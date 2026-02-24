@@ -1,0 +1,157 @@
+{
+    "features": [
+        {
+            "id": "FEAT-001",
+            "category": "functional",
+            "priority": "high",
+            "description": "用户可以创建新的待办事项",
+            "acceptance_criteria": [
+                "页面显示'添加任务'按钮",
+                "点击按钮显示输入表单",
+                "输入任务标题和描述",
+                "点击'保存'按钮",
+                "验证任务出现在任务列表中"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-002",
+            "category": "functional",
+            "priority": "high",
+            "description": "用户可以查看所有待办事项列表",
+            "acceptance_criteria": [
+                "页面加载时显示任务列表",
+                "每个任务显示标题和状态",
+                "列表支持滚动",
+                "空列表显示提示信息"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-003",
+            "category": "functional",
+            "priority": "high",
+            "description": "用户可以标记任务为已完成",
+            "acceptance_criteria": [
+                "每个任务显示复选框",
+                "点击复选框切换完成状态",
+                "已完成任务显示删除线样式",
+                "状态变化持久化保存"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-004",
+            "category": "functional",
+            "priority": "medium",
+            "description": "用户可以编辑现有任务",
+            "acceptance_criteria": [
+                "任务项显示'编辑'按钮",
+                "点击后显示编辑表单",
+                "表单预填充当前内容",
+                "保存后更新任务显示"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-005",
+            "category": "functional",
+            "priority": "medium",
+            "description": "用户可以删除任务",
+            "acceptance_criteria": [
+                "任务项显示'删除'按钮",
+                "点击后显示确认对话框",
+                "确认后从列表中移除",
+                "取消则保持原样"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-006",
+            "category": "functional",
+            "priority": "medium",
+            "description": "用户可以按状态筛选任务",
+            "acceptance_criteria": [
+                "显示筛选按钮组：全部/进行中/已完成",
+                "点击筛选按钮更新列表显示",
+                "筛选状态保持高亮",
+                "筛选后任务计数正确"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-007",
+            "category": "visual",
+            "priority": "medium",
+            "description": "应用具有响应式设计",
+            "acceptance_criteria": [
+                "在桌面浏览器正常显示",
+                "在平板设备正常显示",
+                "在手机浏览器正常显示",
+                "布局自适应不同屏幕尺寸"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-008",
+            "category": "visual",
+            "priority": "low",
+            "description": "支持深色模式切换",
+            "acceptance_criteria": [
+                "显示主题切换按钮",
+                "点击切换浅色/深色主题",
+                "主题选择保存到本地存储",
+                "刷新页面保持主题设置"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-009",
+            "category": "performance",
+            "priority": "low",
+            "description": "任务数据持久化到本地存储",
+            "acceptance_criteria": [
+                "任务变化自动保存",
+                "刷新页面后数据保留",
+                "清除浏览器数据后重置",
+                "保存性能不影响用户体验"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-010",
+            "category": "accessibility",
+            "priority": "low",
+            "description": "应用支持键盘导航",
+            "acceptance_criteria": [
+                "Tab键可以遍历所有交互元素",
+                "Enter键可以激活按钮",
+                "焦点状态清晰可见",
+                "支持Esc键关闭对话框"
+            ],
+            "passes": false,
+            "notes": ""
+        }
+    ],
+    "project_info": {
+        "name": "待办事项管理Web应用示例",
+        "description": "一个简单的TodoList应用，演示长时间运行Agent的特性管理",
+        "created_at": "2026-02-14",
+        "total_features": 10
+    },
+    "statistics": {
+        "total": 10,
+        "completed": 0,
+        "in_progress": 0,
+        "pending": 10
+    }
+}

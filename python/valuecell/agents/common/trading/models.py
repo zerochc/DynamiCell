@@ -260,33 +260,92 @@ class TradingConfig(BaseModel):
     
     # Take Profit and Stop Loss thresholds
     take_profit_pct: float = Field(
-        default=22.0,  # Updated default: 22% take profit
-        description="Take profit threshold in percentage (e.g., 22.0 for +22%)",
+        default=15.0,  # 降低为 15%，作为最终兜底
+        description="Take profit threshold in percentage (e.g., 15.0 for +15%)",
     )
     stop_loss_pct: float = Field(
         default=-20.0,  # Updated default: -20% stop loss
         description="Stop loss threshold in percentage (e.g., -20.0 for -20%)",
     )
     
-    # Partial (tiered) take profit with trailing stop
+    # 多层分段止盈配置 (Multi-tiered Take Profit)
+    # 逐步锁定利润，避免利润回撤
+    tiered_tp_enabled: bool = Field(
+        default=True,
+        description="启用多层分段止盈：逐步锁定利润",
+    )
+    # 三层止盈阈值
+    tier1_tp_threshold_pct: float = Field(
+        default=4.0,  # 优化：5.0 → 4.0，降低首层止盈门槛
+        description="第一层止盈阈值 (例如 4.0 表示 +4%)",
+    )
+    tier2_tp_threshold_pct: float = Field(
+        default=6.0,  # 优化：8.0 → 6.0，提高触发频率
+        description="第二层止盈阈值 (例如 6.0 表示 +6%)",
+    )
+    tier3_tp_threshold_pct: float = Field(
+        default=9.0,  # 优化：12.0 → 9.0，更现实的止盈目标
+        description="第三层止盈阈值 (例如 9.0 表示 +9%)",
+    )
+    tier4_tp_threshold_pct: float = Field(
+        default=12.0,  # 新增第4层：应对+18%~+28%的高利润场景
+        description="第四层止盈阈值 (例如 12.0 表示 +12%)",
+    )
+    # 每层止盈平仓比例
+    tiered_tp_close_ratio: float = Field(
+        default=0.25,
+        description="每层止盈平仓比例 (例如 0.25 表示 25%)",
+        ge=0.0,
+        le=0.5,
+    )
+    # 移动止损回撤（保护剩余仓位）
+    trailing_stop_drawdown_pct: float = Field(
+        default=1.5,
+        description="移动止损回撤阈值 (例如 1.5 表示从峰值回撤 1.5% 触发)",
+        gt=0.0,
+    )
+    
+    # 保留旧字段兼容性（deprecated，将在下个版本移除）
     partial_tp_enabled: bool = Field(
         default=True,
-        description="Enable tiered take profit: partial close at first threshold, trailing stop for remainder",
+        description="[Deprecated] Use tiered_tp_enabled instead",
     )
     partial_tp_threshold_pct: float = Field(
-        default=15.0,
-        description="First-tier take profit threshold (e.g., 15.0 for +15%)",
+        default=5.0,
+        description="[Deprecated] Use tier1_tp_threshold_pct instead",
     )
     partial_tp_close_ratio: float = Field(
-        default=0.3,
-        description="Ratio of position to close at first-tier (e.g., 0.3 for 30%)",
+        default=0.25,
+        description="[Deprecated] Use tiered_tp_close_ratio instead",
         ge=0.0,
         le=1.0,
     )
-    trailing_stop_drawdown_pct: float = Field(
-        default=3.0,
-        description="Max drawdown from peak PnL before triggering trailing stop (e.g., 3.0 for 3%)",
-        gt=0.0,
+    
+    # ===========================================================================
+    # 混合策略配置 (Hybrid Strategy Configuration)
+    # ===========================================================================
+    
+    hybrid_strategy_enabled: bool = Field(
+        default=False,
+        description="是否启用混合策略（AI预测+网格执行模式）"
+    )
+    
+    ai_prediction_interval_sec: int = Field(
+        default=300,  # 5 分钟
+        description="AI 趋势预测的大周期间隔（秒），支持热更新。系统自动计算每N个成功周期调用一次AI"
+    )
+    
+    ai_min_confidence: float = Field(
+        default=0.5,
+        description="AI 预测的最低置信度阈值，低于此值时保持网格策略不变",
+        ge=0.0,
+        le=1.0,
+    )
+    
+    retry_interval_sec: int = Field(
+        default=10,
+        description="数据获取失败时的重试间隔（秒）",
+        ge=1,
     )
     
     # Grid parameters are model-decided at runtime; no user-configurable grid_* fields.
@@ -993,3 +1052,55 @@ class DecisionCycleResult:
     history_records: List[HistoryRecord]
     digest: TradeDigest
     portfolio_view: PortfolioView
+
+
+# =============================================================================
+# 混合策略模型 (Hybrid Strategy Models)
+# =============================================================================
+
+class MarketRegime(str, Enum):
+    """市场状态"""
+    TRENDING_UP = "trending_up"      # 上涨趋势
+    TRENDING_DOWN = "trending_down"  # 下跌趋势
+    RANGING = "ranging"              # 震荡行情
+    HIGH_RISK = "high_risk"          # 高风险（暂停开仓）
+
+
+class StrategyMode(str, Enum):
+    """策略执行模式"""
+    FOLLOW_TREND_GRID = "follow_trend_grid"      # 顺势网格
+    COUNTER_TREND_GRID = "counter_trend_grid"    # 逆势网格
+    PAUSE = "pause"                              # 暂停开仓
+
+
+class GridBias(str, Enum):
+    """网格偏向"""
+    LONG = "long"      # 偏多（下跌加仓，上涨减仓）
+    SHORT = "short"    # 偏空（上涨加仓，下跌减仓）
+    NEUTRAL = "neutral"  # 中性（双向网格）
+
+
+class GridParams(BaseModel):
+    """网格参数"""
+    bias: GridBias = Field(default=GridBias.NEUTRAL, description="网格偏向")
+    step_pct: float = Field(default=0.006, description="网格步长百分比", ge=0.003)
+    max_steps: int = Field(default=5, description="最大网格层数", ge=1)
+    base_fraction: Optional[float] = Field(
+        default=None, description="基础仓位比例", ge=0.0, le=1.0
+    )
+
+
+class PredictionResult(BaseModel):
+    """AI 趋势预测结果"""
+    
+    market_regime: MarketRegime = Field(description="市场状态判断")
+    confidence: float = Field(description="预测置信度", ge=0.0, le=1.0)
+    strategy_mode: StrategyMode = Field(description="建议的策略模式")
+    grid_params: GridParams = Field(description="建议的网格参数")
+    rationale: Optional[str] = Field(default=None, description="AI 分析理由")
+    
+    # 用于验证的指标快照
+    indicators_snapshot: Optional[dict] = Field(
+        default=None, 
+        description="预测时的指标快照，用于事后验证"
+    )

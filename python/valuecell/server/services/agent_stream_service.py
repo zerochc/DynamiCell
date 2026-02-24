@@ -17,6 +17,12 @@ from valuecell.utils.uuid import generate_conversation_id
 
 _TASK_AUTORESTART_STARTED = False
 _AGENT_CLASSES_PRELOADED = False
+_GLOBAL_AGENT_SERVICE: Optional["AgentStreamService"] = None
+
+
+def _get_global_agent_service() -> Optional["AgentStreamService"]:
+    """Get the global agent stream service instance."""
+    return _GLOBAL_AGENT_SERVICE
 
 
 def _preload_agent_classes_once() -> None:
@@ -46,11 +52,13 @@ class AgentStreamService:
 
     def __init__(self):
         """Initialize the agent stream service."""
+        global _GLOBAL_AGENT_SERVICE
         # Preload agent classes before creating orchestrator to avoid
         # Windows import lock deadlocks when using thread pools
         _preload_agent_classes_once()
 
         self.orchestrator = AgentOrchestrator()
+        _GLOBAL_AGENT_SERVICE = self
         logger.info("Agent stream service initialized")
 
     async def stream_query_agent(

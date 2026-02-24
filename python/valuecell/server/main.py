@@ -50,16 +50,17 @@ def main() -> None:
     import os
     log_dir = os.path.join(os.path.dirname(__file__), "../logs")
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "server.log")
+    # 日志文件名包含日期，格式：server_YYYY-MM-DD.log
+    log_file = os.path.join(log_dir, "server_{time:YYYY-MM-DD}.log")
     
-    # Add file sink with rotation
+    # Add file sink with rotation (按日期轮转)
     logger.add(
         log_file,
-        rotation="100 MB",  # Rotate when file reaches 100MB
-        retention="7 days",  # Keep logs for 7 days
-        compression="zip",  # Compress rotated logs
+        rotation="00:00",  # 每天凌晨00:00轮转
+        retention="30 days",  # 保留30天的日志（之前是7天）
+        compression="zip",  # 压缩旧日志
         encoding="utf-8",
-        enqueue=True,  # Thread-safe logging
+        enqueue=True,  # 线程安全的日志记录
         backtrace=True,
         diagnose=True,
         level="DEBUG",
@@ -105,12 +106,27 @@ def main() -> None:
         )
         control_thread.start()
 
+    # ========== 启动策略进化调度器 ==========
+    try:
+        from valuecell.strategy_evolution.scheduler import start_evolution_scheduler
+        evolution_scheduler = start_evolution_scheduler()
+        logger.info("🧬 Strategy evolution system initialized")
+    except Exception as e:
+        logger.warning(f"⚠️ Failed to start evolution scheduler: {e}")
+        evolution_scheduler = None
+
     try:
         server.run()
     except KeyboardInterrupt:
         logger.info("KeyboardInterrupt caught; requesting shutdown")
         request_stop()
     finally:
+        # 停止策略进化调度器
+        if evolution_scheduler:
+            try:
+                evolution_scheduler.stop()
+            except:
+                pass
         request_stop()
 
 

@@ -114,7 +114,7 @@ const CreateStrategyModal: FC<CreateStrategyModalProps> = ({
         trading_mode === "virtual"
           ? "Virtual"
           : EXCHANGE_OPTIONS.find((ex) => ex.value === exchange_id)?.label ||
-            exchange_id;
+          exchange_id;
 
       const baseName = `${modelName}-${exchangeName}`;
       let newName = baseName;
@@ -140,6 +140,11 @@ const CreateStrategyModal: FC<CreateStrategyModalProps> = ({
       symbols: TRADING_SYMBOLS,
       template_id: prompts.length > 0 ? prompts[0].id : "",
       decide_interval: 60, // Default: 60 seconds (1 minute)
+      // 混合策略配置
+      hybrid_strategy_enabled: false,
+      ai_prediction_interval_sec: 300,
+      ai_min_confidence: 0.7,
+      retry_interval_sec: 10,
     },
     validators: {
       onSubmit: tradingStrategySchema,

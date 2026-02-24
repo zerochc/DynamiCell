@@ -45,6 +45,11 @@ export const TradingStrategyForm = withForm({
     decide_interval: 60,
     symbols: TRADING_SYMBOLS,
     template_id: "",
+    // 混合策略配置
+    hybrid_strategy_enabled: false,
+    ai_prediction_interval_sec: 300,
+    ai_min_confidence: 0.7,
+    retry_interval_sec: 10,
   },
   props: {
     prompts: [] as StrategyPrompt[],
@@ -184,6 +189,68 @@ export const TradingStrategyForm = withForm({
                   </Field>
                 )}
               </form.Field>
+            );
+          }}
+        </form.Subscribe>
+
+        {/* 混合策略配置 */}
+        <form.AppField name="hybrid_strategy_enabled">
+          {(field) => (
+            <Field>
+              <div className="flex items-center justify-between">
+                <FieldLabel className="font-medium text-base text-foreground">
+                  启用混合策略 (AI预测 + 网格执行)
+                </FieldLabel>
+                <input
+                  type="checkbox"
+                  checked={field.state.value}
+                  onChange={(e) => field.handleChange(e.target.checked)}
+                  className="h-4 w-4 rounded border-gray-300"
+                />
+              </div>
+              <p className="text-sm text-muted-foreground mt-1">
+                每隔一定周期调用 AI 分析市场趋势，日常使用网格策略执行交易
+              </p>
+              <FieldError errors={field.state.meta.errors} />
+            </Field>
+          )}
+        </form.AppField>
+
+        {/* 混合策略参数（仅在启用时显示） */}
+        <form.Subscribe selector={(state) => state.values.hybrid_strategy_enabled}>
+          {(hybridEnabled) => {
+            return (
+              hybridEnabled && (
+                <FieldGroup className="gap-4 rounded-lg border p-4 bg-muted/30">
+                  <p className="text-sm font-medium">混合策略参数配置</p>
+
+                  <FieldGroup className="flex flex-row gap-4">
+                    <form.AppField name="ai_prediction_interval_sec">
+                      {(field) => (
+                        <field.NumberField
+                          className="flex-1"
+                          label="AI 预测间隔 (秒)"
+                          placeholder="300"
+                        />
+                      )}
+                    </form.AppField>
+
+                    <form.AppField name="ai_min_confidence">
+                      {(field) => (
+                        <field.NumberField
+                          className="flex-1"
+                          label="AI 最低置信度"
+                          placeholder="0.7"
+                        />
+                      )}
+                    </form.AppField>
+                  </FieldGroup>
+
+                  <p className="text-xs text-muted-foreground">
+                    💡 提示：AI 预测间隔 300秒 + 决策间隔 60秒 = 每 5 个周期调用一次 AI
+                  </p>
+                </FieldGroup>
+              )
             );
           }}
         </form.Subscribe>

@@ -370,14 +370,23 @@ class DefaultDecisionCoordinator(DecisionCoordinator):
             pre_view = None
 
         for tx in tx_results:
-            # Skip failed or rejected trades - only create history entries for successful fills
-            # (including partial fills which may still have filled_qty > 0)
-            if tx.status in (TxStatus.ERROR, TxStatus.REJECTED):
+            # ✅ CRITICAL FIX: Only create trades for explicitly successful executions
+            # Previous logic only excluded ERROR/REJECTED, but didn't verify success.
+            # This ensures only confirmed fills update positions (affects both VIRTUAL and LIVE modes).
+            if tx.status not in (TxStatus.FILLED, TxStatus.PARTIAL):
+                logger.debug(
+                    f"⏭️ Skipping trade creation for {tx.instrument.symbol}: "
+                    f"status={tx.status.value} (not FILLED/PARTIAL)"
+                )
                 continue
 
             qty = float(tx.filled_qty or 0.0)
-            # Skip trades with zero filled quantity
+            # Skip trades with zero filled quantity (defensive check)
             if qty == 0:
+                logger.warning(
+                    f"⚠️ Unexpected: TxResult status={tx.status.value} but filled_qty=0 "
+                    f"for {tx.instrument.symbol}"
+                )
                 continue
 
             price = float(tx.avg_exec_price or 0.0)

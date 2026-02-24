@@ -139,6 +139,7 @@ def create_app() -> FastAPI:
             logger.info(f"Error configuring adapters: {e}")
 
         yield
+        
         # Shutdown
         logger.info("ValueCell Server shutting down...")
 

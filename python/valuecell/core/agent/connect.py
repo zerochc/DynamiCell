@@ -444,67 +444,86 @@ class RemoteConnections:
         """Launch the agent locally if a factory is available."""
         # Existing running task: keep as is
         if ctx.agent_task and not ctx.agent_task.done():
+            logger.debug(f"Agent '{ctx.name}' is already running")
             return
 
         # Clean up finished tasks and propagate failures
         if ctx.agent_task and ctx.agent_task.done():
             try:
                 ctx.agent_task.result()
+                logger.warning(f"Agent '{ctx.name}' task completed unexpectedly, will restart")
             except Exception as exc:
+                logger.error(f"Agent '{ctx.name}' failed during previous startup: {exc}")
                 raise RuntimeError(f"Agent '{ctx.name}' failed during startup") from exc
             finally:
                 ctx.agent_task = None
                 ctx.agent_instance = None
 
         if ctx.agent_instance is None:
+            logger.info(f"Building local agent instance for '{ctx.name}'")
             agent_instance = await _build_local_agent(ctx)
             if agent_instance is None:
+                logger.warning(f"No local agent factory available for '{ctx.name}', skipping local startup")
                 return
             ctx.agent_instance = agent_instance
-            logger.info(f"Launching in-process agent '{ctx.name}'")
+            logger.info(f"Successfully built agent instance for '{ctx.name}'")
 
         if ctx.agent_task is None:
-            logger.info(f"Creating task to run in-process agent '{ctx.name}'")
-            ctx.agent_task = asyncio.create_task(ctx.agent_instance.serve())
-            # Give the event loop a chance to schedule startup work
-            await asyncio.sleep(0)
-            if ctx.agent_task.done():
-                try:
-                    ctx.agent_task.result()
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Agent '{ctx.name}' failed during startup"
-                    ) from exc
-                finally:
-                    ctx.agent_task = None
-                    ctx.agent_instance = None
+            logger.info(f"Starting agent server for '{ctx.name}' at {ctx.url}")
+            try:
+                ctx.agent_task = asyncio.create_task(ctx.agent_instance.serve())
+                # Give more time for the server to start up
+                await asyncio.sleep(0.5)
+                if ctx.agent_task.done():
+                    try:
+                        ctx.agent_task.result()
+                        logger.error(f"Agent '{ctx.name}' server terminated immediately after startup")
+                    except Exception as exc:
+                        logger.error(f"Agent '{ctx.name}' server failed to start: {exc}")
+                        raise RuntimeError(
+                            f"Agent '{ctx.name}' failed during startup"
+                        ) from exc
+                    finally:
+                        ctx.agent_task = None
+                        ctx.agent_instance = None
+                else:
+                    logger.info(f"Agent '{ctx.name}' server task created successfully")
+            except Exception as exc:
+                logger.error(f"Failed to create agent server task for '{ctx.name}': {exc}")
+                raise
 
     async def _initialize_client(self, client: AgentClient, ctx: AgentContext) -> None:
         """Initialize client with retry for local agents."""
-        retries = 3 if ctx.agent_task else 1
-        delay = 0.2
+        # For local agents with running tasks, give more retries and longer delays
+        retries = 5 if ctx.agent_task else 1
+        delay = 0.5
         logger.info(
-            f"_initialize_client: initializing client for '{ctx.name}' (retries={retries})"
+            f"Initializing client for '{ctx.name}' at {ctx.url} (retries={retries})"
         )
+        
+        last_error = None
         for attempt in range(retries):
             try:
                 await client.ensure_initialized()
                 logger.info(
-                    f"Client initialized for '{ctx.name}' on attempt {attempt + 1}"
+                    f"✓ Client successfully initialized for '{ctx.name}' on attempt {attempt + 1}/{retries}"
                 )
                 return
             except Exception as exc:
+                last_error = exc
                 if attempt >= retries - 1:
+                    logger.error(
+                        f"✗ Failed to initialize client for '{ctx.name}' after {retries} attempts. "
+                        f"Last error: {exc}. "
+                        f"URL: {ctx.url}. "
+                        f"Agent task running: {ctx.agent_task is not None and not ctx.agent_task.done() if ctx.agent_task else False}"
+                    )
                     raise
-                logger.debug(
-                    "Retrying client initialization for '{}' ({}/{}): {}",
-                    ctx.name,
-                    attempt + 1,
-                    retries,
-                    exc,
+                logger.warning(
+                    f"Retry {attempt + 1}/{retries}: Client initialization failed for '{ctx.name}': {exc}"
                 )
                 await asyncio.sleep(delay)
-                delay = min(delay * 2, 1.0)
+                delay = min(delay * 1.5, 2.0)
 
     async def _start_listener(
         self,

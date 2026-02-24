@@ -258,3 +258,61 @@ class SimpleMarketDataSource(BaseMarketDataSource):
                 )
 
         return dict(snapshot)
+    
+    async def get_orderbook_snapshot(
+        self, 
+        symbols: List[str], 
+        depth: int = 3
+    ) -> dict:
+        """
+        获取订单簿快照（前 N 档）
+        
+        Args:
+            symbols: 交易对列表
+            depth: 订单簿深度（默认3档）
+            
+        Returns:
+            {
+                'BTC/USDT': {
+                    'bids': [[price, amount], ...],  # 前3档买单
+                    'asks': [[price, amount], ...],  # 前3档卖单
+                    'timestamp': 1234567890
+                },
+                ...
+            }
+        """
+        snapshot = {}
+        exchange_cls = get_exchange_cls(self._exchange_id)
+        exchange = exchange_cls({
+            'newUpdates': False,
+            'timeout': 30000,  # 30 seconds timeout
+        })
+        
+        try:
+            for symbol in symbols:
+                sym = normalize_symbol(symbol)
+                try:
+                    orderbook = await exchange.fetch_order_book(sym, limit=depth)
+                    snapshot[symbol] = {
+                        'bids': orderbook['bids'][:depth],
+                        'asks': orderbook['asks'][:depth],
+                        'timestamp': orderbook.get('timestamp'),
+                    }
+                    logger.debug(
+                        f"Fetched orderbook for {sym}: "
+                        f"{len(orderbook.get('bids', []))} bids, "
+                        f"{len(orderbook.get('asks', []))} asks"
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to fetch orderbook for {symbol}: {e}"
+                    )
+        finally:
+            try:
+                await exchange.close()
+            except Exception:
+                logger.exception(
+                    f"Failed to close exchange connection for {self._exchange_id}"
+                )
+        
+        return snapshot

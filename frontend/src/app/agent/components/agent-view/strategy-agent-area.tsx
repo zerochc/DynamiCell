@@ -12,14 +12,12 @@ import {
   useStartStrategy,
   useStopStrategy,
 } from "@/api/strategy";
-import CreateStrategyModal from "@/app/agent/components/strategy-items/modals/create-strategy-modal";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import type { AgentViewProps } from "@/types/agent";
 import type { Strategy } from "@/types/strategy";
 import {
   CreateStrategyModal,
-  MarketStateScores,
   PortfolioPositionsGroup,
   StrategyComposeList,
   TradeStrategyGroup,
@@ -179,12 +177,12 @@ const StrategyAgentArea: FC<AgentViewProps> = () => {
               tradingMode={selectedStrategy.trading_mode}
             />
             <div className="flex flex-1 flex-col overflow-y-auto">
-              {/* 动态策略市场状态 */}
-              {selectedStrategy.enable_dynamic_strategy && (
+              {/* 动态策略市场状态 - MarketStateScores component removed */}
+              {/* {selectedStrategy.enable_dynamic_strategy && (
                 <div className="border-b p-6">
-                  <MarketStateScores strategy={selectedStrategy} />
+                  <!-- MarketStateScores placeholder -->
                 </div>
-              )}
+              )} */}
 
               {/* 持仓和投资组合摘要 */}
               <PortfolioPositionsGroup

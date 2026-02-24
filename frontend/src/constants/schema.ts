@@ -73,13 +73,18 @@ export const createTradingStrategySchema = (t: TFunction) =>
     max_leverage: z
       .number()
       .min(1, t("validation.trading.maxLeverageMin"))
-      .max(5, t("validation.trading.maxLeverageMax")),
+      .max(10, t("validation.trading.maxLeverageMax")),
     symbols: z.array(z.string()).min(1, t("validation.trading.symbolsMin")),
     template_id: z.string().min(1, t("validation.trading.templateRequired")),
     decide_interval: z
       .number()
       .min(10, t("validation.trading.decideIntervalMin"))
       .max(3600, t("validation.trading.decideIntervalMax")),
+    // 混合策略配置
+    hybrid_strategy_enabled: z.boolean().optional().default(false),
+    ai_prediction_interval_sec: z.number().optional().default(300),
+    ai_min_confidence: z.number().optional().default(0.5),
+    retry_interval_sec: z.number().optional().default(10),
   });
 
 export const createCopyTradingStrategySchema = (t: TFunction) =>
@@ -93,7 +98,7 @@ export const createCopyTradingStrategySchema = (t: TFunction) =>
     max_leverage: z
       .number()
       .min(1, t("validation.trading.maxLeverageMin"))
-      .max(5, t("validation.trading.maxLeverageMax")),
+      .max(10, t("validation.trading.maxLeverageMax")),
     symbols: z.array(z.string()).min(1, t("validation.trading.symbolsMin")),
     decide_interval: z
       .number()

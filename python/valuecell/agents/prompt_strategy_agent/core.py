@@ -49,5 +49,10 @@ class PromptBasedStrategyAgent(BaseStrategyAgent):
         self, request: UserRequest
     ) -> BaseComposer | None:
         """Use default LLM-based composer."""
+        
+        # 检查是否启用混合策略
+        if request.trading_config.hybrid_strategy_enabled:
+            # 返回 None，让 runtime.py 创建 HybridComposer
+            return None
 
         return LlmComposer(request=request)

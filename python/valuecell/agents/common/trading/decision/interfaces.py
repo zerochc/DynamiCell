@@ -16,6 +16,7 @@ from ..models import (
     TradeInstruction,
     TradePlanProposal,
     TradeSide,
+    TradingMode,
     UserRequest,
 )
 from ..utils import extract_price_map
@@ -438,10 +439,49 @@ class BaseComposer(ABC):
                 )
 
                 if quantity <= self._quantity_precision:
-                    logger.warning(
-                        f"SKIPPED: {symbol} quantity={quantity} <= precision={self._quantity_precision} after normalization"
+                    # 判断是否为平仓类指令（CLOSE_LONG / CLOSE_SHORT）
+                    is_close_action = item.action in (
+                        TradeDecisionAction.CLOSE_LONG,
+                        TradeDecisionAction.CLOSE_SHORT,
                     )
+                    if is_close_action:
+                        # 平仓指令被归一化为0，说明虚拟仓位数量极小但未被清零
+                        # 这会导致止盈/止损循环触发但始终无效，是严重状态异常
+                        logger.error(
+                            f"🚨 SKIPPED CLOSE: {symbol} action={item.action.value} "
+                            f"quantity={quantity} <= precision={self._quantity_precision} after normalization. "
+                            f"原始请求量={item.target_qty:.6f}, 当前虚拟仓位qty={current_qty:.6f}. "
+                            f"虚拟仓位可能处于状态异常（数量极小无法平仓），请检查portfolio同步。"
+                        )
+                        # P1修复：仅在虚拟盘（VIRTUAL/PAPER）模式下才强制清零
+                        # 实盘（LIVE）模式下：不修改本地状态，下一周期会从交易所同步真实持仓
+                        # 实盘模式下只记录ERROR，让交易所数据作为最终真相来源
+                        is_virtual_mode = (
+                            self._request.exchange_config.trading_mode == TradingMode.VIRTUAL
+                        )
+                        if is_virtual_mode:
+                            pos_snap = context.portfolio.positions.get(symbol)
+                            if pos_snap is not None and abs(float(pos_snap.quantity or 0.0)) > 0:
+                                old_qty = pos_snap.quantity
+                                pos_snap.quantity = 0.0
+                                pos_snap.unrealized_pnl = 0.0
+                                projected_positions[symbol] = 0.0
+                                logger.warning(
+                                    f"🔧 [VIRTUAL] 强制清零虚拟持仓 {symbol}: qty: {old_qty:.6f} → 0.0 "
+                                    f"（平仓归一化为0，持仓残留已自动清除）"
+                                )
+                        else:
+                            # LIVE模式：不强制清零，依赖下一周期的交易所持仓同步来更新本地状态
+                            logger.error(
+                                f"🚨 [LIVE] SKIPPED CLOSE quantity归零但本地持仓未清零: {symbol} qty={current_qty:.6f}. "
+                                f"将依赖下一周期从交易所同步真实持仓状态。"
+                            )
+                    else:
+                        logger.warning(
+                            f"SKIPPED: {symbol} quantity={quantity} <= precision={self._quantity_precision} after normalization"
+                        )
                     continue
+
 
                 # Update projected positions for subsequent guardrails
                 signed_delta = quantity if side is TradeSide.BUY else -quantity

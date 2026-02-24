@@ -1,5 +1,4 @@
-import { Play, Plus, TrendingUp } from "lucide-react";
-import { Copy, Eye, MoreVertical, Plus, TrendingUp } from "lucide-react";
+import { Copy, Eye, MoreVertical, Play, Plus, TrendingUp } from "lucide-react";
 import { type FC, memo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useStrategyPerformance } from "@/api/strategy";
@@ -55,8 +54,8 @@ interface TradeStrategyGroupProps {
   strategies: Strategy[];
   selectedStrategy?: Strategy | null;
   onStrategySelect?: (strategy: Strategy) => void;
-  onStrategyStop?: (strategyId: number) => void;
-  onStrategyDelete?: (strategyId: number) => void;
+  onStrategyStop?: (strategyId: string) => void;
+  onStrategyDelete?: (strategyId: string) => void;
   onPositionClose?: (strategyId: string, symbol: string, ratio: number) => void;
   onStrategyRestart?: (strategyId: string) => void;
 }
@@ -132,7 +131,7 @@ const TradeStrategyCard: FC<TradeStrategyCardProps> = ({
 
         {/* Status Badge */}
         <div className="flex items-center gap-2"
-             onClick={(e) => e.stopPropagation()}>
+          onClick={(e) => e.stopPropagation()}>
           {strategy.status === "stopped" && strategy.stop_reason ? (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -238,6 +237,17 @@ const TradeStrategyCard: FC<TradeStrategyCardProps> = ({
                 <Copy className="ml-1 size-5" />
                 {t("strategy.action.duplicate")}
               </DropdownMenuItem>
+              {strategy.strategy_type === "GridStrategy" && (
+                <ClosePositionModal
+                  strategyId={strategy.strategy_id}
+                  onConfirm={(symbol: string, ratio: number) => onClosePosition?.(symbol, ratio)}
+                >
+                  <DropdownMenuItem onSelect={(e) => e.preventDefault()}>
+                    <TrendingUp className="ml-1 size-5" />
+                    平仓
+                  </DropdownMenuItem>
+                </ClosePositionModal>
+              )}
               <DropdownMenuItem onClick={() => setIsDeleting(true)}>
                 <SvgIcon
                   name={DeleteStrategy}
@@ -294,24 +304,24 @@ const TradeStrategyGroup: FC<TradeStrategyGroupProps> = ({
   return (
     <>
       {hasStrategies ? (
-        <div className="scroll-container flex flex-1flex-col gap-3">
-            {strategies.map((strategy) => (
-              <TradeStrategyCard
-                key={strategy.strategy_id}
-                strategy={strategy}
-                isSelected={
-                  selectedStrategy?.strategy_id === strategy.strategy_id
-                }
-                onClick={() => onStrategySelect?.(strategy)}
-                onStop={() => onStrategyStop?.(strategy.strategy_id)}
-                onDelete={() => onStrategyDelete?.(strategy.strategy_id)}
-                onClosePosition={(symbol, ratio) =>
-                  onPositionClose?.(strategy.strategy_id, symbol, ratio)
-                }
-                onRestart={() => onStrategyRestart?.(strategy.strategy_id)}
-              />
-            ))}
-          </div>
+        <div className="scroll-container flex flex-1 flex-col gap-3">
+          {strategies.map((strategy) => (
+            <TradeStrategyCard
+              key={strategy.strategy_id}
+              strategy={strategy}
+              isSelected={
+                selectedStrategy?.strategy_id === strategy.strategy_id
+              }
+              onClick={() => onStrategySelect?.(strategy)}
+              onStop={() => onStrategyStop?.(strategy.strategy_id)}
+              onDelete={() => onStrategyDelete?.(strategy.strategy_id)}
+              onClosePosition={(symbol, ratio) =>
+                onPositionClose?.(strategy.strategy_id, symbol, ratio)
+              }
+              onRestart={() => onStrategyRestart?.(strategy.strategy_id)}
+            />
+          ))}
+        </div>
 
       ) : (
         <div className="flex w-80 items-center justify-center rounded-xl border-2 border-border border-dashed bg-muted/50">

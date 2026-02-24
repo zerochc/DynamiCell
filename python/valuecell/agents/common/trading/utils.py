@@ -1,7 +1,7 @@
 import asyncio
 import os
 import random
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 import ccxt.pro as ccxtpro
 import httpx

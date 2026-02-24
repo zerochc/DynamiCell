@@ -1,0 +1,68 @@
+version: '3.8'
+
+services:
+  # DynamiCell 混合策略服务
+  valuecell:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: valuecell-hybrid-strategy
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # 基础配置
+      - AGENT_DEBUG_MODE=false
+      - PYTHONUNBUFFERED=1
+      
+      # 数据库配置（可选）
+      - DATABASE_URL=${DATABASE_URL:-sqlite:///app/data/valuecell.db}
+      
+      # LLM 配置（从 .env 加载）
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      
+      # 交易所配置（从 .env 加载）
+      - BINANCE_API_KEY=${BINANCE_API_KEY}
+      - BINANCE_SECRET_KEY=${BINANCE_SECRET_KEY}
+      - BINANCE_TESTNET=${BINANCE_TESTNET:-true}
+      
+      # 中国镜像加速
+      - UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+      - BUN_INSTALL_REGISTRY=https://registry.npmmirror.com
+    
+    volumes:
+      # 持久化数据
+      - ./data:/app/data
+      # 日志目录
+      - ./logs:/app/logs
+      # 环境变量配置
+      - ./.env:/app/.env:ro
+    
+    networks:
+      - valuecell-network
+    
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    
+    # 资源限制
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+networks:
+  valuecell-network:
+    driver: bridge
+
+volumes:
+  data:
+  logs:

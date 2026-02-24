@@ -6,7 +6,10 @@ from loguru import logger
 from valuecell.server.db.repositories.strategy_repository import get_strategy_repository
 from valuecell.utils.uuid import generate_uuid
 
-from ..decision import BaseComposer, LlmComposer
+from ..decision.grid_composer.grid_composer import GridComposer
+from ..decision.hybrid_composer import HybridComposer
+from ..decision.interfaces import BaseComposer
+from ..decision.prompt_based.composer import LlmComposer
 from ..execution import BaseExecutionGateway
 from ..execution.factory import create_execution_gateway
 from ..features import DefaultFeaturesPipeline
@@ -195,9 +198,15 @@ async def create_strategy_runtime(
         strategy_id=strategy_id,
     )
 
-    # Use custom composer if provided, otherwise default to LlmComposer
+    # Create composer based on strategy configuration
     if composer is None:
-        composer = LlmComposer(request=request)
+        # 检查是否启用混合策略
+        if request.trading_config.hybrid_strategy_enabled:
+            logger.info("🎯 Hybrid strategy enabled, using HybridComposer")
+            composer = HybridComposer(request=request)
+        else:
+            # 默认使用 LlmComposer
+            composer = LlmComposer(request=request)
 
     if features_pipeline is None:
         features_pipeline = DefaultFeaturesPipeline.from_request(request)

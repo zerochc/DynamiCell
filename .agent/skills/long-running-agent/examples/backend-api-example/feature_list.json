@@ -1,0 +1,166 @@
+{
+    "features": [
+        {
+            "id": "FEAT-001",
+            "category": "functional",
+            "priority": "high",
+            "description": "创建新用户账户的API端点",
+            "acceptance_criteria": [
+                "POST /api/users 接受用户数据",
+                "验证必需字段（用户名、邮箱、密码）",
+                "密码正确哈希存储",
+                "返回201状态和用户对象",
+                "邮箱重复时返回400错误"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-002",
+            "category": "functional",
+            "priority": "high",
+            "description": "用户认证和JWT生成",
+            "acceptance_criteria": [
+                "POST /api/auth/login 接受凭据",
+                "验证用户名和密码",
+                "成功时返回JWT token",
+                "失败时返回401错误",
+                "Token包含用户ID和过期时间"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-003",
+            "category": "functional",
+            "priority": "high",
+            "description": "获取用户信息的API端点",
+            "acceptance_criteria": [
+                "GET /api/users/:id 返回用户信息",
+                "需要有效的JWT认证",
+                "返回200状态和用户对象",
+                "不返回密码哈希",
+                "用户不存在时返回404"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-004",
+            "category": "functional",
+            "priority": "high",
+            "description": "创建资源的API端点",
+            "acceptance_criteria": [
+                "POST /api/resources 接受资源数据",
+                "需要JWT认证",
+                "验证必需字段",
+                "关联到当前用户",
+                "返回201状态和资源对象"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-005",
+            "category": "functional",
+            "priority": "medium",
+            "description": "列出用户资源的API端点",
+            "acceptance_criteria": [
+                "GET /api/resources 返回资源列表",
+                "需要JWT认证",
+                "只返回当前用户的资源",
+                "支持分页参数(?page=1&limit=10)",
+                "返回总数量元数据"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-006",
+            "category": "functional",
+            "priority": "medium",
+            "description": "更新资源的API端点",
+            "acceptance_criteria": [
+                "PUT /api/resources/:id 接受更新数据",
+                "需要JWT认证",
+                "验证资源所有权",
+                "返回200状态和更新后对象",
+                "无权限时返回403错误"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-007",
+            "category": "functional",
+            "priority": "medium",
+            "description": "删除资源的API端点",
+            "acceptance_criteria": [
+                "DELETE /api/resources/:id 删除资源",
+                "需要JWT认证",
+                "验证资源所有权",
+                "返回204状态",
+                "无权限时返回403错误"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-008",
+            "category": "security",
+            "priority": "high",
+            "description": "实现请求速率限制",
+            "acceptance_criteria": [
+                "每IP每分钟最多100请求",
+                "超限时返回429状态",
+                "响应头包含速率限制信息",
+                "认证端点有更严格限制（10/分钟）",
+                "管理员IP可绕过限制"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-009",
+            "category": "testing",
+            "priority": "medium",
+            "description": "API集成测试套件",
+            "acceptance_criteria": [
+                "测试所有端点的成功路径",
+                "测试认证失败场景",
+                "测试权限验证",
+                "测试输入验证",
+                "测试覆盖率>80%"
+            ],
+            "passes": false,
+            "notes": ""
+        },
+        {
+            "id": "FEAT-010",
+            "category": "performance",
+            "priority": "low",
+            "description": "数据库查询优化",
+            "acceptance_criteria": [
+                "关键表添加索引",
+                "N+1查询问题解决",
+                "慢查询日志启用",
+                "列表端点响应时间<100ms",
+                "数据库连接池配置"
+            ],
+            "passes": false,
+            "notes": ""
+        }
+    ],
+    "project_info": {
+        "name": "RESTful API后端服务示例",
+        "description": "一个用户和资源管理的REST API，演示长时间运行Agent在后端开发中的应用",
+        "created_at": "2026-02-14",
+        "total_features": 10
+    },
+    "statistics": {
+        "total": 10,
+        "completed": 0,
+        "in_progress": 0,
+        "pending": 10
+    }
+}

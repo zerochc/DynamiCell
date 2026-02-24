@@ -38,7 +38,12 @@ class GridStrategyAgent(BaseStrategyAgent):
     async def _create_decision_composer(
         self, request: UserRequest
     ) -> BaseComposer | None:
-        # Adjust step_pct / max_steps / base_fraction as needed
+        # 检查是否启用混合策略
+        if request.trading_config.hybrid_strategy_enabled:
+            # 返回 None，让 runtime.py 创建 HybridComposer
+            return None
+        
+        # 否则使用 GridComposer
         return GridComposer(
             request=request,
             step_pct=0.001,  # 0.1% per step (more sensitive)

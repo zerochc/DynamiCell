@@ -1,5 +1,8 @@
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
+import logging
+
+logger = logging.getLogger(__name__)
 
 from valuecell.agents.common.trading.models import (
     Constraints,
@@ -106,6 +109,29 @@ class InMemoryPortfolioService(BasePortfolioService):
         total_realized = float(self._view.total_realized_pnl or 0.0)
 
         for trade in trades:
+            # ✅ NEW: Defensive validation - ensure trade has valid data
+            # This protects against corrupted trades from reaching position updates
+            # (affects both VIRTUAL and LIVE modes)
+            if not trade.quantity or trade.quantity == 0:
+                logger.warning(
+                    f"⚠️ Skipping zero-quantity trade for {trade.instrument.symbol}, "
+                    f"trade_id={trade.trade_id}"
+                )
+                continue
+            
+            # ✅ NEW: Validate price data exists
+            if (
+                trade.avg_exec_price is None
+                and trade.entry_price is None
+                and trade.exit_price is None
+            ):
+                logger.warning(
+                    f"⚠️ Skipping trade with no price data for {trade.instrument.symbol}, "
+                    f"trade_id={trade.trade_id}"
+                )
+                continue
+            
+            # Original logic continues...
             symbol = trade.instrument.symbol
             # Use execution price for settlement and marking. Fallback sensibly.
             exec_price = None

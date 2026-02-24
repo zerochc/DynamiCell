@@ -5,6 +5,7 @@ from valuecell.agents.common.trading.models import (
     TradeInstruction,
     TradeSide,
     TxResult,
+    TxStatus,  # ✅ NEW: Import TxStatus for status field
     derive_side_from_action,
 )
 from valuecell.agents.common.trading.utils import extract_price_map
@@ -62,6 +63,7 @@ class PaperExecutionGateway(BaseExecutionGateway):
                     fee_cost=fee_cost or None,
                     leverage=inst.leverage,
                     meta=inst.meta,
+                    status=TxStatus.FILLED,  # ✅ NEW: Explicitly mark as FILLED
                 )
             )
 

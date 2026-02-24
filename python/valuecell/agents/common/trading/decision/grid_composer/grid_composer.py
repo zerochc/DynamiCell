@@ -13,8 +13,10 @@ from valuecell.agents.common.trading.constants import (
 from ...models import (
     ComposeContext,
     ComposeResult,
+    GridBias,
     InstrumentRef,
     MarketType,
+    StrategyMode,
     TradeDecisionAction,
     TradeDecisionItem,
     TradePlanProposal,
@@ -51,12 +53,19 @@ class GridComposer(BaseComposer):
         use_llm_params: bool = False,
         default_slippage_bps: int = 25,
         quantity_precision: float = 1e-9,
+        max_loss_per_trade_pct: float = -5.0,  # 单笔最大亏损百分比（-6.0%→-5.0%，5x杠杆下仅需价格跌1%即触发，阈值更紧）
+        max_concurrent_positions: int = 3,  # 最大同时持仓数（风控：防止持仓累积）
+        min_open_interval_sec: int = 300,  # 最小开仓间隔秒数（风控：防止频繁开仓）
     ) -> None:
         super().__init__(
             request,
             default_slippage_bps=default_slippage_bps,
             quantity_precision=quantity_precision,
         )
+        # 风控参数
+        self._max_concurrent_positions = max_concurrent_positions
+        self._min_open_interval_ms = min_open_interval_sec * 1000
+        self._last_open_ts: int = 0  # 最后开仓时间戳
         self._step_pct = float(step_pct)
         self._max_steps = int(max_steps)
         self._base_fraction = float(base_fraction)
@@ -82,8 +91,16 @@ class GridComposer(BaseComposer):
         # Track symbols that have hit Stop Loss and should not be traded anymore
         self._stopped_symbols: set[str] = set()
         
+        # 新增: stopped_symbols自动恢复机制
+        self._stopped_timestamps: dict[str, int] = {}  # {symbol: stop_timestamp}
+        self._stopped_cooldown_cycles: dict[str, int] = {}  # {symbol: elapsed_cycles}
+        self.STOP_LOSS_COOLDOWN_CYCLES = 20  # 20个策略周期后自动恢复（约20*70s≈23分钟，防止止损后立即反向开仓）
+        
         # Tiered take-profit tracking: {symbol: {partial_closed: bool, peak_pnl: float}}
         self._tp_tracking: dict[str, dict] = {}
+        
+        # 单笔最大亏损保护参数
+        self._max_loss_per_trade_pct = float(max_loss_per_trade_pct)
 
     def _max_abs_change_pct(self, context: ComposeContext) -> Optional[float]:
         symbols = list(self._request.trading_config.symbols or [])
@@ -146,10 +163,141 @@ class GridComposer(BaseComposer):
             pass
         return f" — zone_pct=[-{float(self._grid_lower_pct or 0.0):.4f}, +{float(self._grid_upper_pct or 0.0):.4f}]"
 
-    async def compose(self, context: ComposeContext) -> ComposeResult:
+    def _should_allow_grid_add(
+        self, 
+        symbol: str, 
+        pnl_pct: float, 
+        trend_score: float,
+        strategy_mode,
+        grid_count: int
+    ) -> Tuple[bool, str]:
+        """
+        优化后的加仓判断逻辑
+        
+        规则:
+        1. 顺势策略(FOLLOW_TREND_GRID)
+           - 趋势强(|trend_score| > 30): 允许加仓至 -8%
+           - 趋势中等(20-30): 允许加仓至 -6%
+           - 趋势弱(<20): 允许加仓至 -5%
+           
+        2. 逆势策略(COUNTER_TREND_GRID)
+           - 严格限制: 仅在 -3% 以内允许加仓
+           
+        3. 震荡策略(PAUSE/其他)
+           - 中等限制: 仅在 -4% 以内允许加仓
+        
+        Args:
+            symbol: 交易对
+            pnl_pct: 当前PnL百分比
+            trend_score: 趋势评分
+            strategy_mode: 策略模式
+            grid_count: 当前网格数量
+            
+        Returns:
+            (是否允许, 原因)
+        """
+        from valuecell.agents.common.trading.decision.trend_analyzer import StrategyMode
+        
+        # 检查网格数量限制
+        max_grids = 5
+        if grid_count >= max_grids:
+            return False, f"网格数已达上限({grid_count}/{max_grids})"
+        
+        # 根据策略模式确定加仓阈值
+        if strategy_mode == StrategyMode.FOLLOW_TREND_GRID:
+            # 顺势策略: 根据趋势强度动态调整
+            abs_trend = abs(trend_score)
+            
+            if abs_trend > 30:
+                # 强趋势: 允许更大回撤加仓
+                threshold = -8.0
+                reason = f"强趋势({trend_score:.1f})"
+            elif abs_trend > 20:
+                # 中等趋势
+                threshold = -6.0
+                reason = f"中趋势({trend_score:.1f})"
+            else:
+                # 弱趋势
+                threshold = -5.0
+                reason = f"弱趋势({trend_score:.1f})"
+        
+        elif strategy_mode == StrategyMode.COUNTER_TREND_GRID:
+            # 逆势策略: 严格限制，避免逆势加仓亏损扩大
+            # P4修复：当趋势分数 < -5 时表示市场处于持续下行趋势而非震荡，
+            # 此时禁止逆势多头加仓，避免在单边下行行情中大量堆积多头仓位
+            TREND_SCORE_LONG_BLOCK_THRESHOLD = -5.0
+            if trend_score <= TREND_SCORE_LONG_BLOCK_THRESHOLD:
+                return False, (
+                    f"逆势策略-趋势过滤: trend_score={trend_score:.1f} <= {TREND_SCORE_LONG_BLOCK_THRESHOLD:.1f}，"
+                    f"市场处于持续下行趋势，禁止逆势多头加仓（防止单边下跌中仓位累积）"
+                )
+            threshold = -3.0
+            reason = "逆势策略(严格)"
+        
+        else:
+            # 震荡/暂停策略: 中等限制
+            threshold = -4.0
+            reason = "震荡策略(中等)"
+        
+        # 判断是否允许加仓
+        if pnl_pct >= threshold:
+            return True, f"允许加仓({reason}, PnL={pnl_pct:.2f}% >= {threshold}%)"
+        else:
+            return False, f"禁止加仓({reason}, PnL={pnl_pct:.2f}% < {threshold}%)"
+    
+    async def compose(
+        self, 
+        context: ComposeContext, 
+        trend_bias: Optional[GridBias] = None,
+        strategy_mode: Optional[StrategyMode] = None,
+        trend_score: float = 0.0
+    ) -> ComposeResult:
         ts = int(context.ts)
+        # 保存strategy_mode和trend_score供后续开仓决策使用
+        self._current_strategy_mode = strategy_mode or StrategyMode.COUNTER_TREND_GRID
+        self._current_trend_score = trend_score
         # Define symbols early for use in TP/SL and param logic
         symbols = list(dict.fromkeys(self._request.trading_config.symbols))
+        
+        # ========== 新增: 检查stopped_symbols自动恢复条件 ==========
+        symbols_to_resume = []
+        for symbol in list(self._stopped_symbols):  # 使用list()避免迭代时修改集合
+            # 增加冷却周期计数
+            if symbol in self._stopped_cooldown_cycles:
+                self._stopped_cooldown_cycles[symbol] += 1
+                elapsed_cycles = self._stopped_cooldown_cycles[symbol]
+                
+                # 检查是否满足恢复条件
+                if elapsed_cycles >= self.STOP_LOSS_COOLDOWN_CYCLES:
+                    # 额外检查: 持仓已清零
+                    pos = context.portfolio.positions.get(symbol)
+                    qty = float(getattr(pos, "quantity", 0.0) or 0.0)
+                    
+                    if abs(qty) <= self._quantity_precision:
+                        symbols_to_resume.append(symbol)
+                    else:
+                        logger.warning(
+                            f"⚠️ {symbol} cooldown expired ({elapsed_cycles} cycles) "
+                            f"but position not cleared (qty={qty:.4f}). Keeping in stopped list."
+                        )
+            else:
+                # ✅ 修复：如果不在stopped_symbols中，确保清零cooldown计数
+                if symbol in self._stopped_cooldown_cycles:
+                    self._stopped_cooldown_cycles.pop(symbol, None)
+                    logger.debug(f"✅ Cleared cooldown counter for {symbol} (not in stopped list)")
+        
+        
+        # 批量恢复
+        for symbol in symbols_to_resume:
+            self._stopped_symbols.remove(symbol)
+            self._stopped_timestamps.pop(symbol, None)
+            self._stopped_cooldown_cycles.pop(symbol, None)
+            logger.warning(
+                f"♻️ Auto-resumed {symbol} after {self.STOP_LOSS_COOLDOWN_CYCLES} cycles. "
+                f"Trading is now allowed again."
+            )
+        # ========== 恢复检查结束 ==========
+
 
         # 0) Quick pre-check: Skip LLM if no buying power and no positions to close
         # This saves expensive LLM calls when we can't trade anyway
@@ -176,14 +324,16 @@ class GridComposer(BaseComposer):
 
         # 2) User grid overrides removed — parameters decided by the model only
 
-        # 3) Refresh LLM advice periodically (always enabled)
+
+        # 3) Refresh LLM advice periodically (temporarily disabled per user request)
+        # 禁用LLM动态参数调整，使用固定网格参数
         try:
-            source_is_llm = True
+            source_is_llm = False  # 改为False禁用LLM参数调整
             should_refresh = (
                 (self._last_llm_advice_ts is None)
                 or (
                     (ts - int(self._last_llm_advice_ts))
-                    >= int(self._llm_advice_refresh_sec)
+                    >= int(self._llm_advice_refresh_sec * 1000)  # Convert seconds to milliseconds
                 )
                 or (not self._llm_params_applied)
             )
@@ -353,7 +503,13 @@ class GridComposer(BaseComposer):
             # If symbol is already stopped (hit SL previously), don't process it unless we still have position to close
             if symbol in self._stopped_symbols:
                # We might want to check here if position remains and retry close, otherwise skip
-               logger.debug(f"⏭️ Skipping {symbol}: already in stopped_symbols")
+               elapsed = self._stopped_cooldown_cycles.get(symbol, 0)
+               remaining = max(0, self.STOP_LOSS_COOLDOWN_CYCLES - elapsed)
+               logger.debug(
+                   f"⏭️ Skipping {symbol}: stopped due to SL "
+                   f"(cooldown: {elapsed}/{self.STOP_LOSS_COOLDOWN_CYCLES}, "
+                   f"resume in {remaining} cycles)"
+               )
                pass
 
             pos = context.portfolio.positions.get(symbol)
@@ -401,61 +557,261 @@ class GridComposer(BaseComposer):
                     f"(TP={tp_pct_threshold}% SL={sl_pct_threshold}%)"
                 )
                 
-                # Get tiered TP config
-                partial_tp_enabled = getattr(self._request.trading_config, 'partial_tp_enabled', True)
-                partial_tp_threshold = float(getattr(self._request.trading_config, 'partial_tp_threshold_pct', 15.0))
-                partial_tp_ratio = float(getattr(self._request.trading_config, 'partial_tp_close_ratio', 0.3))
-                trailing_drawdown = float(getattr(self._request.trading_config, 'trailing_stop_drawdown_pct', 3.0))
+                # ================================================
+                # 多层分段止盈逻辑 (Multi-tiered Take Profit)
+                # ================================================
+                tiered_tp_enabled = getattr(self._request.trading_config, 'tiered_tp_enabled', True)
+                tier1_threshold = float(getattr(self._request.trading_config, 'tier1_tp_threshold_pct', 4.0))  # 盈亏比优化：7.0 → 4.0
+                tier2_threshold = float(getattr(self._request.trading_config, 'tier2_tp_threshold_pct', 6.0))  # 盈亏比优化：10.0 → 6.0
+                tier3_threshold = float(getattr(self._request.trading_config, 'tier3_tp_threshold_pct', 9.0))  # 盈亏比优化：14.0 → 9.0
+                tier4_threshold = float(getattr(self._request.trading_config, 'tier4_tp_threshold_pct', 12.0))  # 新增：应对高利润场景
+                tiered_tp_ratio = float(getattr(self._request.trading_config, 'tiered_tp_close_ratio', 0.25))
+                base_trailing_drawdown = float(getattr(self._request.trading_config, 'trailing_stop_drawdown_pct', 1.8))  # 1.5 → 1.8
+                min_profit_for_trailing = float(getattr(self._request.trading_config, 'min_profit_for_trailing_pct', 4.0))  # 盈亏比优化：7.0 → 4.0
                 
-                # Initialize tracking state for this symbol
+                # 初始化多层止盈跟踪状态
+                # tier_closed: 0=未触发, 1=tier1已触发, 2=tier2已触发, 3=tier3已触发, 4=tier4已触发
                 if symbol not in self._tp_tracking:
-                    self._tp_tracking[symbol] = {'partial_closed': False, 'peak_pnl': pnl_pct}
+                    self._tp_tracking[symbol] = {
+                        'tier_closed': 0,
+                        'peak_pnl': pnl_pct,
+                        'original_qty': abs(quantity)
+                    }
                 
                 track = self._tp_tracking[symbol]
+                # 更新峰值 PnL
                 if pnl_pct > track['peak_pnl']:
                     track['peak_pnl'] = pnl_pct
                 
-                # Tier 1: Partial take profit
-                if partial_tp_enabled and not track['partial_closed'] and pnl_pct >= partial_tp_threshold:
-                    action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
-                    close_qty = abs(quantity) * partial_tp_ratio
-                    logger.warning(f"[PARTIAL TP] {symbol}: pnl={pnl_pct:.2f}% >= {partial_tp_threshold}%. Closing {partial_tp_ratio*100:.0f}% ({close_qty:.4f})")
-                    items.append(TradeDecisionItem(
-                        instrument=InstrumentRef(symbol=symbol, exchange_id=self._request.exchange_config.exchange_id),
-                        action=action, target_qty=close_qty, leverage=1.0, confidence=1.0,
-                        rationale=f"Partial TP: pnl={pnl_pct:.2f}% >= {partial_tp_threshold}%. Closing {partial_tp_ratio*100:.0f}%."
-                    ))
-                    track['partial_closed'] = True
-                    track['peak_pnl'] = pnl_pct
-                    continue
+                # 计算当前层级的平仓数量
+                # 修复：使用当前实际仓位而非original_qty，确保止盈平仓量与实际仓位匹配
+                current_qty = abs(quantity)
+                close_qty_per_tier = current_qty * tiered_tp_ratio
                 
-                # Tier 2: Trailing stop (after partial close)
-                if partial_tp_enabled and track['partial_closed']:
-                    drawdown = track['peak_pnl'] - pnl_pct
-                    if drawdown >= trailing_drawdown:
+                if tiered_tp_enabled:
+                    # Tier 1: 第一层止盈 (默认 +5%)
+                    if track['tier_closed'] < 1 and pnl_pct >= tier1_threshold:
                         action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
-                        logger.warning(f"[TRAILING STOP] {symbol}: peak={track['peak_pnl']:.2f}% current={pnl_pct:.2f}% drawdown={drawdown:.2f}%")
+                        close_qty = min(close_qty_per_tier, abs(quantity))
+                        logger.warning(
+                            f"[TIER 1 TP] {symbol}: pnl={pnl_pct:.2f}% >= {tier1_threshold}%. "
+                            f"Closing {tiered_tp_ratio*100:.0f}% ({close_qty:.4f})"
+                        )
                         items.append(TradeDecisionItem(
                             instrument=InstrumentRef(symbol=symbol, exchange_id=self._request.exchange_config.exchange_id),
-                            action=action, target_qty=abs(quantity), leverage=1.0, confidence=1.0,
-                            rationale=f"Trailing stop: drawdown={drawdown:.2f}% from peak={track['peak_pnl']:.2f}%."
+                            action=action, target_qty=close_qty, leverage=actual_leverage, confidence=1.0,
+                            rationale=f"Tier 1 TP: pnl={pnl_pct:.2f}% >= {tier1_threshold}%. 平仓{tiered_tp_ratio*100:.0f}%锁定利润."
                         ))
-                        self._tp_tracking[symbol] = {'partial_closed': False, 'peak_pnl': 0.0}
+                        track['tier_closed'] = 1
+                        track['peak_pnl'] = pnl_pct
                         continue
+                    
+                    # Tier 2: 第二层止盈 (默认 +8%)
+                    if track['tier_closed'] < 2 and track['tier_closed'] >= 1 and pnl_pct >= tier2_threshold:
+                        action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
+                        close_qty = min(close_qty_per_tier, abs(quantity))
+                        logger.warning(
+                            f"[TIER 2 TP] {symbol}: pnl={pnl_pct:.2f}% >= {tier2_threshold}%. "
+                            f"Closing {tiered_tp_ratio*100:.0f}% ({close_qty:.4f})"
+                        )
+                        items.append(TradeDecisionItem(
+                            instrument=InstrumentRef(symbol=symbol, exchange_id=self._request.exchange_config.exchange_id),
+                            action=action, target_qty=close_qty, leverage=actual_leverage, confidence=1.0,
+                            rationale=f"Tier 2 TP: pnl={pnl_pct:.2f}% >= {tier2_threshold}%. 平仓{tiered_tp_ratio*100:.0f}%锁定利润."
+                        ))
+                        track['tier_closed'] = 2
+                        track['peak_pnl'] = pnl_pct
+                        continue
+                    
+                    # Tier 3: 第三层止盈 (默认 +12%)
+                    if track['tier_closed'] < 3 and track['tier_closed'] >= 2 and pnl_pct >= tier3_threshold:
+                        action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
+                        close_qty = min(close_qty_per_tier, abs(quantity))
+                        logger.warning(
+                            f"[TIER 3 TP] {symbol}: pnl={pnl_pct:.2f}% >= {tier3_threshold}%. "
+                            f"Closing {tiered_tp_ratio*100:.0f}% ({close_qty:.4f})"
+                        )
+                        items.append(TradeDecisionItem(
+                            instrument=InstrumentRef(symbol=symbol, exchange_id=self._request.exchange_config.exchange_id),
+                            action=action, target_qty=close_qty, leverage=actual_leverage, confidence=1.0,
+                            rationale=f"Tier 3 TP: pnl={pnl_pct:.2f}% >= {tier3_threshold}%. 平仓{tiered_tp_ratio*100:.0f}%锁定利润."
+                        ))
+                        track['tier_closed'] = 3
+                        track['peak_pnl'] = pnl_pct
+                        continue
+                    
+                    # Tier 4 TP: 第四层止盈 (新增：应对高利润场景)
+                    if track['tier_closed'] == 3 and pnl_pct >= tier4_threshold:
+                        close_qty = quantity * tiered_tp_ratio
+                        action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
+                        logger.warning(
+                            f"[TIER 4 TP] {symbol}: pnl={pnl_pct:.2f}% >= {tier4_threshold}%. "
+                            f"Closing {tiered_tp_ratio*100:.0f}% ({close_qty:.4f})"
+                        )
+                        items.append(TradeDecisionItem(
+                            instrument=InstrumentRef(symbol=symbol, exchange_id=self._request.exchange_config.exchange_id),
+                            action=action, target_qty=close_qty, leverage=actual_leverage, confidence=1.0,
+                            rationale=f"Tier 4 TP: pnl={pnl_pct:.2f}% >= {tier4_threshold}%. 平仓{tiered_tp_ratio*100:.0f}%锁定利润."
+                        ))
+                        track['tier_closed'] = 4
+                        track['peak_pnl'] = pnl_pct
+                        continue
+                    
+                    # ✅ 兜底机制：Tier 4后全量平仓剩余仓位
+                    # 防止仓位累积，确保所有仓位最终都会平仓
+                    if track['tier_closed'] >= 4 and abs(quantity) > self._quantity_precision:
+                        action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
+                        logger.warning(
+                            f"[FULL CLOSE] {symbol}: All tiers completed (tier_closed={track['tier_closed']}), "
+                            f"closing remaining position {abs(quantity):.4f}"
+                        )
+                        items.append(TradeDecisionItem(
+                            instrument=InstrumentRef(symbol=symbol, exchange_id=self._request.exchange_config.exchange_id),
+                            action=action, target_qty=abs(quantity), leverage=actual_leverage, confidence=1.0,
+                            rationale=f"Full close: All 4 tiers completed, ensuring no position accumulation."
+                        ))
+                        # 重置跟踪状态
+                        self._tp_tracking[symbol] = {'tier_closed': 0, 'peak_pnl': 0.0, 'original_qty': 0.0}
+                        continue
+                    
+                    # Trailing Stop: 移动止损保护剩余仓位 (已触发至少 tier1 后生效)
+                    # 优化：只有达到最小盈利目标后才启用追踪止损
+                    # 动态回撤阈值：根据PnL调整容忍度
+                    if track['tier_closed'] >= 1 and track['peak_pnl'] >= min_profit_for_trailing:
+                        # 动态计算回撤阈值
+                        if pnl_pct >= 20.0:
+                            trailing_drawdown = 3.0  # 高利润区，允许更大回撤
+                        elif pnl_pct >= 15.0:
+                            trailing_drawdown = 2.5
+                        elif pnl_pct >= 10.0:
+                            trailing_drawdown = 2.0
+                        elif pnl_pct >= 7.0:
+                            trailing_drawdown = 1.5
+                        else:
+                            trailing_drawdown = base_trailing_drawdown  # 使用配置值
+                        
+                        drawdown = track['peak_pnl'] - pnl_pct
+                        if drawdown >= trailing_drawdown:
+                            action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
+                            logger.warning(
+                                f"[TRAILING STOP] {symbol}: peak={track['peak_pnl']:.2f}% "
+                                f"current={pnl_pct:.2f}% drawdown={drawdown:.2f}% >= {trailing_drawdown}%"
+                            )
+                            items.append(TradeDecisionItem(
+                                instrument=InstrumentRef(symbol=symbol, exchange_id=self._request.exchange_config.exchange_id),
+                                action=action, target_qty=abs(quantity), leverage=actual_leverage, confidence=1.0,
+                                rationale=f"Trailing stop: 从峰值{track['peak_pnl']:.2f}%回撤{drawdown:.2f}%>=阈值{trailing_drawdown}%. 平仓保护利润."
+                            ))
+                            # 重置跟踪状态
+                            self._tp_tracking[symbol] = {'tier_closed': 0, 'peak_pnl': 0.0, 'original_qty': 0.0}
+                            continue
                 
-                # Fallback: Full TP at higher threshold
+                # Fallback: 全量止盈 (所有层级都触发后的最终保护)
                 if pnl_pct >= tp_pct_threshold:
                     action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
                     logger.warning(f"[FULL TP] {symbol}: pnl={pnl_pct:.2f}% >= {tp_pct_threshold}%. Closing full position.")
                     items.append(TradeDecisionItem(
                         instrument=InstrumentRef(symbol=symbol, exchange_id=self._request.exchange_config.exchange_id),
-                        action=action, target_qty=abs(quantity), leverage=1.0, confidence=1.0,
-                        rationale=f"Full TP: pnl={pnl_pct:.2f}% >= {tp_pct_threshold}%.")
-                    )
+                        action=action, target_qty=abs(quantity), leverage=actual_leverage, confidence=1.0,
+                        rationale=f"Full TP: pnl={pnl_pct:.2f}% >= {tp_pct_threshold}%. 全部平仓."
+                    ))
                     if symbol in self._tp_tracking:
-                        self._tp_tracking[symbol] = {'partial_closed': False, 'peak_pnl': 0.0}
+                        self._tp_tracking[symbol] = {'tier_closed': 0, 'peak_pnl': 0.0, 'original_qty': 0.0}
                     continue
 
+                # ================================================
+                # 单笔最大亏损保护 (优先级最高)
+                # ================================================
+                MAX_LOSS_PER_TRADE = float(
+                    getattr(self._request.trading_config, 'max_loss_per_trade_pct', self._max_loss_per_trade_pct)
+                )
+                
+                # 检查单笔最大亏损（优先于分层止损）
+                if pnl_pct <= MAX_LOSS_PER_TRADE:
+                    action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
+                    logger.error(
+                        f"⚠️ MAX LOSS PER TRADE triggered for {symbol}: "
+                        f"pnl={pnl_pct:.2f}% <= {MAX_LOSS_PER_TRADE}%. "
+                        f"Closing position and entering {self.STOP_LOSS_COOLDOWN_CYCLES}-cycle cooldown to prevent immediate re-entry."
+                    )
+                    items.append(
+                        TradeDecisionItem(
+                            instrument=InstrumentRef(
+                                symbol=symbol,
+                                exchange_id=self._request.exchange_config.exchange_id,
+                            ),
+                            action=action,
+                            target_qty=abs(quantity),
+                            leverage=actual_leverage,
+                            confidence=1.0,
+                            rationale=f"Max Loss Protection: pnl={pnl_pct:.2f}% <= {MAX_LOSS_PER_TRADE}%. 单笔最大亏损保护平仓，进入{self.STOP_LOSS_COOLDOWN_CYCLES}周期冷却。"
+                        )
+                    )
+                    # P2修复：MAX LOSS触发后加入冷却，防止止损后立即反向开仓导致双向亏损
+                    self._stopped_symbols.add(symbol)
+                    self._stopped_timestamps[symbol] = ts
+                    self._stopped_cooldown_cycles[symbol] = 0
+                    continue  # 跳过后续止损检查
+                
+                # ================================================
+                # 分批止损逻辑 (Tiered Stop Loss)  
+                # ================================================
+                # 新增:分层止损,避免一次性全部止损造成巨额亏损
+                PARTIAL_STOP_LOSS_THRESHOLD = -15.0  # % 第一层:部分止损
+                PARTIAL_STOP_LOSS_RATIO = 0.5  # 平仓50%
+                EMERGENCY_STOP_LOSS = -18.0  # % 第二层:紧急全平
+                # 原-20%全量止损保留作为最终兜底
+                
+                # 第一层:-15%部分止损(平50%)
+                if pnl_pct <= PARTIAL_STOP_LOSS_THRESHOLD and pnl_pct > EMERGENCY_STOP_LOSS:
+                    action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
+                    close_qty = abs(quantity) * PARTIAL_STOP_LOSS_RATIO
+                    logger.error(
+                        f"⚠️ PARTIAL STOP LOSS triggered for {symbol}: pnl={pnl_pct:.2f}% <= {PARTIAL_STOP_LOSS_THRESHOLD}%. "
+                        f"Closing {PARTIAL_STOP_LOSS_RATIO*100:.0f}% ({close_qty:.4f}) of position."
+                    )
+                    items.append(
+                        TradeDecisionItem(
+                            instrument=InstrumentRef(
+                                symbol=symbol,
+                                exchange_id=self._request.exchange_config.exchange_id,
+                            ),
+                            action=action,
+                            target_qty=close_qty,
+                            leverage=actual_leverage,
+                            confidence=1.0,
+                            rationale=f"Partial Stop Loss: pnl={pnl_pct:.2f}% <= {PARTIAL_STOP_LOSS_THRESHOLD}%. 部分平仓{PARTIAL_STOP_LOSS_RATIO*100:.0f}%减少风险。"
+                        )
+                    )
+                    continue  # 跳过后续止损检查
+
+                # 第二层:-18%紧急全平
+                elif pnl_pct <= EMERGENCY_STOP_LOSS and pnl_pct > sl_pct_threshold:
+                    action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
+                    logger.error(
+                        f"🔶 EMERGENCY STOP LOSS triggered for {symbol}: pnl={pnl_pct:.2f}% <= {EMERGENCY_STOP_LOSS}%. "
+                        f"Closing ALL positions qty={abs(quantity):.4f} and STOPPING {symbol} strategy."
+                    )
+                    items.append(
+                        TradeDecisionItem(
+                            instrument=InstrumentRef(
+                                symbol=symbol,
+                                exchange_id=self._request.exchange_config.exchange_id,
+                            ),
+                            action=action,
+                            target_qty=abs(quantity),  # 全部平仓
+                            leverage=actual_leverage,
+                            confidence=1.0,
+                            rationale=f"Emergency Stop Loss: pnl={pnl_pct:.2f}% <= {EMERGENCY_STOP_LOSS}%. 紧急全部平仓并停止{symbol}策略。"
+                        )
+                    )
+                    self._stopped_symbols.add(symbol)  # 禁止后续交易
+                    self._stopped_timestamps[symbol] = ts  # 记录止损时间
+                    self._stopped_cooldown_cycles[symbol] = 0  # 初始化冷却周期计数
+                    should_stop_strategy = True
+                    continue
+
+                # 第三层:-20%全量止损(原有逻辑,作为兜底) 
                 # Check Stop Loss
                 if pnl_pct <= sl_pct_threshold:
                     action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
@@ -470,12 +826,14 @@ class GridComposer(BaseComposer):
                             ),
                             action=action,
                             target_qty=abs(quantity), # Close full position
-                            leverage=1.0,
+                            leverage=actual_leverage,
                             confidence=1.0,
                             rationale=f"Stop Loss triggered: pnl={pnl_pct:.2f}% <= {sl_pct_threshold}%. Closing position and STOPPING strategy for {symbol}. (Restart strategy to resume)."
                         )
                     )
                     self._stopped_symbols.add(symbol) # Blacklist this symbol
+                    self._stopped_timestamps[symbol] = ts  # 记录止损时间
+                    self._stopped_cooldown_cycles[symbol] = 0  # 初始化冷却周期计数
                     should_stop_strategy = True  # Signal coordinator to stop the strategy
                     continue # Skip grid logic for this symbol
 
@@ -486,7 +844,12 @@ class GridComposer(BaseComposer):
             
             # Skip if symbol is stopped (hit SL)
             if symbol in self._stopped_symbols:
-                noop_reasons.append(f"{symbol}: STOPPED due to previous Stop Loss (Restart to resume).")
+                elapsed = self._stopped_cooldown_cycles.get(symbol, 0)
+                remaining = max(0, self.STOP_LOSS_COOLDOWN_CYCLES - elapsed)
+                noop_reasons.append(
+                    f"{symbol}: STOPPED due to SL (cooldown {elapsed}/{self.STOP_LOSS_COOLDOWN_CYCLES}, "
+                    f"auto-resume in {remaining} cycles)"
+                )
                 continue
 
             price = float(price_map.get(symbol) or 0.0)
@@ -554,81 +917,182 @@ class GridComposer(BaseComposer):
                 # For initial opens, direction follows price movement across a step
                 moved_down = curr_px <= prev_px * (1.0 - self._step_pct)
                 moved_up = curr_px >= prev_px * (1.0 + self._step_pct)
-                if moved_down:
-                    items.append(
-                        TradeDecisionItem(
-                            instrument=InstrumentRef(
-                                symbol=symbol,
-                                exchange_id=self._request.exchange_config.exchange_id,
-                            ),
-                            action=TradeDecisionAction.OPEN_LONG,
-                            target_qty=base_qty,
-                            leverage=(
-                                1.0
-                                if is_spot
-                                else min(
-                                    float(
-                                        self._request.trading_config.max_leverage or 1.0
-                                    ),
-                                    float(
-                                        constraints.max_leverage
-                                        or self._request.trading_config.max_leverage
-                                        or 1.0
-                                    ),
-                                )
-                            ),
-                            confidence=1.0,
-                            rationale=f"Grid open-long: crossed down ≥1 step from prev {prev_px:.4f} to {curr_px:.4f}{self._zone_suffix(context)}",
-                        )
+                
+                # ==========================================================
+                # 开仓逻辑根据 strategy_mode 和 trend_bias 决定
+                # ==========================================================
+                # 
+                # 顺势网格 (FOLLOW_TREND_GRID):
+                #   - LONG bias + 价格回调 → 做多 (Buy the Dip)
+                #   - SHORT bias + 价格反弹 → 做空 (Sell the Rally)
+                #   - 其他情况不开仓
+                #
+                # 逆势网格 (COUNTER_TREND_GRID):
+                #   - 价格下跌 → 做多 (Low Buy)
+                #   - 价格上涨 → 做空（非Spot）或不操作（Spot）
+                #
+                # PAUSE 模式: 不开新仓
+                # ==========================================================
+                
+                current_mode = getattr(self, '_current_strategy_mode', StrategyMode.COUNTER_TREND_GRID)
+                
+                # PAUSE 模式不开新仓
+                if current_mode == StrategyMode.PAUSE:
+                    noop_reasons.append(
+                        f"{symbol}: PAUSE mode active, skipping new position"
                     )
-                elif (not is_spot) and moved_up:
-                    items.append(
-                        TradeDecisionItem(
-                            instrument=InstrumentRef(
-                                symbol=symbol,
-                                exchange_id=self._request.exchange_config.exchange_id,
-                            ),
-                            action=TradeDecisionAction.OPEN_SHORT,
-                            target_qty=base_qty,
-                            leverage=min(
-                                float(self._request.trading_config.max_leverage or 1.0),
+                    continue
+                
+                # ✅ 风控检查：最大持仓数限制
+                current_position_count = sum(
+                    1 for s in symbols 
+                    if s in context.portfolio.positions 
+                    and abs(float(getattr(context.portfolio.positions.get(s), 'quantity', 0.0) or 0.0)) > self._quantity_precision
+                )
+                if current_position_count >= self._max_concurrent_positions:
+                    noop_reasons.append(
+                        f"{symbol}: Max concurrent positions ({self._max_concurrent_positions}) reached, "
+                        f"current: {current_position_count}"
+                    )
+                    continue
+                
+                # ✅ 风控检查：开仓冷却
+                if self._last_open_ts > 0:
+                    elapsed_ms = ts - self._last_open_ts
+                    if elapsed_ms < self._min_open_interval_ms:
+                        noop_reasons.append(
+                            f"{symbol}: Open cooldown active, "
+                            f"elapsed: {elapsed_ms/1000:.0f}s < required: {self._min_open_interval_ms/1000:.0f}s"
+                        )
+                        continue
+                
+                action = None
+                rationale = ""
+                
+                if current_mode == StrategyMode.FOLLOW_TREND_GRID:
+                    # 顺势网格逻辑
+                    if trend_bias == GridBias.LONG and moved_down:
+                        # 多头趋势 + 价格回调 → 逢低做多
+                        action = TradeDecisionAction.OPEN_LONG
+                        rationale = f"Follow-Trend LONG: buy the dip - crossed down ≥1 step from {prev_px:.4f} to {curr_px:.4f}"
+                    elif trend_bias == GridBias.SHORT and moved_up and (not is_spot):
+                        # 空头趋势 + 价格反弹 → 逢高做空
+                        action = TradeDecisionAction.OPEN_SHORT
+                        rationale = f"Follow-Trend SHORT: sell the rally - crossed up ≥1 step from {prev_px:.4f} to {curr_px:.4f}"
+                    elif trend_bias == GridBias.LONG and moved_up:
+                        # 多头趋势 + 价格突破 → 追涨（动量开仓）
+                        action = TradeDecisionAction.OPEN_LONG
+                        rationale = f"Follow-Trend LONG (Momentum): breakout - crossed up ≥1 step from {prev_px:.4f} to {curr_px:.4f}"
+                    elif trend_bias == GridBias.SHORT and moved_down and (not is_spot):
+                        # 空头趋势 + 价格破位 → 追空（动量开仓）
+                        action = TradeDecisionAction.OPEN_SHORT
+                        rationale = f"Follow-Trend SHORT (Momentum): breakdown - crossed down ≥1 step from {prev_px:.4f} to {curr_px:.4f}"
+                    else:
+                        # 趋势方向与价格运动不匹配，不开仓
+                        noop_reasons.append(
+                            f"{symbol}: Follow-Trend mode but bias={trend_bias.value if trend_bias else 'None'} not aligned with price move (up={moved_up}, down={moved_down})"
+                        )
+                        continue
+                        
+                else:  # COUNTER_TREND_GRID (逆势网格 / 震荡网格)
+                    # 逆势网格逻辑：高抛低吸
+                    if moved_down:
+                        # P4修复：新开多头前先检查趋势强度
+                        # 当trend_score <= -5时，市场处于持续下行趋势，不应逆势开多
+                        COUNTER_TREND_LONG_BLOCK = -5.0
+                        current_trend = getattr(self, '_current_trend_score', 0.0)
+                        if current_trend <= COUNTER_TREND_LONG_BLOCK:
+                            noop_reasons.append(
+                                f"{symbol}: Counter-Trend LONG blocked — trend_score={current_trend:.1f} <= {COUNTER_TREND_LONG_BLOCK:.1f}，"
+                                f"市场处于持续下行趋势，禁止逆势新开多头仓（防止单边下跌踏空）"
+                            )
+                            continue
+                        # 价格下跌 → 低吸做多
+                        action = TradeDecisionAction.OPEN_LONG
+                        rationale = f"Counter-Trend LONG: low buy - crossed down ≥1 step from {prev_px:.4f} to {curr_px:.4f}{self._zone_suffix(context)}"
+                    elif moved_up:
+                        if is_spot:
+                            # Spot 只能做多，价格上涨时不开新仓
+                            noop_reasons.append(
+                                f"{symbol}: Counter-Trend mode but spot cannot short on up move"
+                            )
+                            continue
+                        else:
+                            # 合约：价格上涨 → 高抛做空
+                            action = TradeDecisionAction.OPEN_SHORT
+                            rationale = f"Counter-Trend SHORT: high sell - crossed up ≥1 step from {prev_px:.4f} to {curr_px:.4f}{self._zone_suffix(context)}"
+                    else:
+                        noop_reasons.append(
+                            f"{symbol}: no position — no grid step crossed (prev={prev_px:.4f}, curr={curr_px:.4f})"
+                        )
+                        continue
+                
+                if action is None:
+                    noop_reasons.append(
+                        f"{symbol}: no valid action determined for mode={current_mode.value}"
+                    )
+                    continue
+                
+                items.append(
+                    TradeDecisionItem(
+                        instrument=InstrumentRef(
+                            symbol=symbol,
+                            exchange_id=self._request.exchange_config.exchange_id,
+                        ),
+                        action=action,
+                        target_qty=base_qty,
+                        leverage=(
+                            1.0
+                            if is_spot
+                            else min(
+                                float(
+                                    self._request.trading_config.max_leverage or 1.0
+                                ),
                                 float(
                                     constraints.max_leverage
                                     or self._request.trading_config.max_leverage
                                     or 1.0
                                 ),
-                            ),
-                            confidence=1.0,
-                            rationale=f"Grid open-short: crossed up ≥1 step from prev {prev_px:.4f} to {curr_px:.4f}{self._zone_suffix(context)}",
-                        )
+                            )
+                        ),
+                        confidence=1.0,
+                        rationale=rationale,
                     )
-                else:
-                    noop_reasons.append(
-                        f"{symbol}: no position — no grid step crossed (prev={prev_px:.4f}, curr={curr_px:.4f})"
-                    )
+                )
+                # ✅ 更新开仓时间戳以触发冷却机制
+                self._last_open_ts = ts
                 continue
 
             # With position: adjust strictly when crossing grid lines from previous to current price
-            pair = resolve_prev_curr_prices(symbol)
-            if pair is None or avg_px <= 0:
+            # 修复：持仓时直接使用 current_price vs avg_price 判断网格触发
+            # 这样价格相对于 avg_price 变化超过 step_pct 就会触发
+            curr_px = float(price_map.get(symbol) or 0.0)
+            if curr_px <= 0 or avg_px <= 0:
                 noop_reasons.append(
-                    f"{symbol}: missing prev/curr or avg price; cannot evaluate grid crossing"
+                    f"{symbol}: missing curr_px or avg_px; cannot evaluate grid crossing"
                 )
                 continue
-            prev_px, curr_px = pair
 
-            # Compute integer grid indices relative to avg price
-            def grid_index(px: float) -> int:
+            # 计算当前价格相对于 avg_price 的网格偏移
+            # grid_index > 0 表示价格高于 avg_price，< 0 表示低于
+            def grid_index_from_avg(px: float) -> int:
                 return int(math.floor((px / avg_px - 1.0) / max(self._step_pct, 1e-9)))
 
-            gi_prev = grid_index(prev_px)
-            gi_curr = grid_index(curr_px)
-            delta_idx = gi_curr - gi_prev
-            if delta_idx == 0:
+            gi_curr = grid_index_from_avg(curr_px)
+            
+            # 添加详细日志帮助诊断
+            logger.debug(
+                f"{symbol}: grid position check - "
+                f"curr_px={curr_px:.4f} avg_px={avg_px:.4f} "
+                f"gi_curr={gi_curr} step_pct={self._step_pct:.4f} qty={qty:.4f}"
+            )
+            
+            # 当 gi_curr == 0 时，价格在 avg_price 附近，不触发
+            if gi_curr == 0:
                 lower = avg_px * (1.0 - self._step_pct)
                 upper = avg_px * (1.0 + self._step_pct)
                 noop_reasons.append(
-                    f"{symbol}: position — no grid index change (prev={prev_px:.4f}, curr={curr_px:.4f}) within [{lower:.4f}, {upper:.4f}]"
+                    f"{symbol}: position — price {curr_px:.4f} within grid zone [{lower:.4f}, {upper:.4f}] around avg {avg_px:.4f}"
                 )
                 continue
 
@@ -644,11 +1108,67 @@ class GridComposer(BaseComposer):
                     )
                     continue
 
-            # Long: add on down, reduce on up
+            # Long: add on down (gi_curr < 0), reduce on up (gi_curr > 0)
             if qty > 0:
-                # Cap per-cycle applied steps by max_steps to avoid oversized reactions
-                applied_steps = min(abs(delta_idx), int(self._max_steps))
-                if delta_idx < 0:
+                # gi_curr 表示当前价格相对于 avg_price 偏移了几个 grid
+                applied_steps = min(abs(gi_curr), int(self._max_steps))
+                if gi_curr < 0:
+                    # ===============================================
+                    # 动态加仓逻辑：基于趋势强度和策略模式调整阈值
+                    # ===============================================
+                    # 计算当前pnl
+                    pos_for_pnl = context.portfolio.positions.get(symbol)
+                    pnl_curr = 0.0
+                    if pos_for_pnl:
+                        mark_px_curr = float(price_map.get(symbol) or pos_for_pnl.mark_price or 0.0)
+                        avg_px_curr = float(pos_for_pnl.avg_price or 0.0)
+                        lev_curr = float(getattr(pos_for_pnl, 'leverage', 1.0) or 1.0)
+                        if mark_px_curr > 0 and avg_px_curr > 0:
+                            pnl_curr = (mark_px_curr - avg_px_curr) / avg_px_curr * 100.0 * lev_curr
+                    
+                    # 获取趋势评分(从compose参数传入)
+                    trend_score_for_check = self._current_trend_score
+                    
+                    # 调用动态加仓判断方法
+                    allowed, reason = self._should_allow_grid_add(
+                        symbol=symbol,
+                        pnl_pct=pnl_curr,
+                        trend_score=trend_score_for_check,
+                        strategy_mode=self._current_strategy_mode,
+                        grid_count=1  # 简化：当前实现中每次加仓视为1个网格
+                    )
+                    
+                    if not allowed:
+                        logger.warning(f"⛔ {symbol}: Grid long add BLOCKED - {reason}")
+                        noop_reasons.append(f"{symbol}: Grid long add blocked - {reason}")
+                        continue
+                    else:
+                        logger.debug(f"✅ {symbol}: Grid long add allowed - {reason}")
+                    
+                    # ✅ 风控检查：最大持仓数限制（加仓也需要检查）
+                    current_position_count = sum(
+                        1 for s in symbols 
+                        if s in context.portfolio.positions 
+                        and abs(float(getattr(context.portfolio.positions.get(s), 'quantity', 0.0) or 0.0)) > self._quantity_precision
+                    )
+                    if current_position_count >= self._max_concurrent_positions:
+                        noop_reasons.append(
+                            f"{symbol}: Max concurrent positions ({self._max_concurrent_positions}) reached (grid add blocked), "
+                            f"current: {current_position_count}"
+                        )
+                        continue
+                    
+                    # ✅ 风控检查：开仓冷却（加仓也视为开仓）
+                    if self._last_open_ts > 0:
+                        elapsed_ms = ts - self._last_open_ts
+                        if elapsed_ms < self._min_open_interval_ms:
+                            noop_reasons.append(
+                                f"{symbol}: Open cooldown active (grid add blocked), "
+                                f"elapsed: {elapsed_ms/1000:.0f}s < required: {self._min_open_interval_ms/1000:.0f}s"
+                            )
+                            continue
+                    
+                    # 价格低于 avg_price，加仓
                     items.append(
                         TradeDecisionItem(
                             instrument=InstrumentRef(
@@ -656,7 +1176,6 @@ class GridComposer(BaseComposer):
                                 exchange_id=self._request.exchange_config.exchange_id,
                             ),
                             action=TradeDecisionAction.OPEN_LONG,
-                            # per-crossing sizing: one base per grid crossed
                             target_qty=base_qty * applied_steps,
                             leverage=1.0
                             if is_spot
@@ -669,10 +1188,15 @@ class GridComposer(BaseComposer):
                                 ),
                             ),
                             confidence=min(1.0, applied_steps / float(self._max_steps)),
-                            rationale=f"Grid long add: crossed {abs(delta_idx)} grid(s) down, applying {applied_steps} (prev={prev_px:.4f} → curr={curr_px:.4f}) around avg {avg_px:.4f}{self._zone_suffix(context)}",
+                            rationale=f"Grid long add: price {curr_px:.4f} is {abs(gi_curr)} grid(s) below avg {avg_px:.4f}, adding {applied_steps} step(s){self._zone_suffix(context)}",
                         )
                     )
-                elif delta_idx > 0:
+                    # ✅ 更新开仓时间戳（加仓也算开仓）
+                    self._last_open_ts = ts
+                elif gi_curr > 0:
+                    # 价格高于 avg_price，减仓锁定利润
+                    pos_for_close = context.portfolio.positions.get(symbol)
+                    close_leverage = float(getattr(pos_for_close, 'leverage', 1.0) or 1.0)
                     items.append(
                         TradeDecisionItem(
                             instrument=InstrumentRef(
@@ -681,17 +1205,78 @@ class GridComposer(BaseComposer):
                             ),
                             action=TradeDecisionAction.CLOSE_LONG,
                             target_qty=min(abs(qty), base_qty * applied_steps),
-                            leverage=1.0,
+                            leverage=close_leverage,
                             confidence=min(1.0, applied_steps / float(self._max_steps)),
-                            rationale=f"Grid long reduce: crossed {abs(delta_idx)} grid(s) up, applying {applied_steps} (prev={prev_px:.4f} → curr={curr_px:.4f}) around avg {avg_px:.4f}{self._zone_suffix(context)}",
+                            rationale=f"Grid long reduce: price {curr_px:.4f} is {gi_curr} grid(s) above avg {avg_px:.4f}, reducing {applied_steps} step(s){self._zone_suffix(context)}",
                         )
                     )
                 continue
 
-            # Short: add on up, cover on down
+            # Short: add on up (gi_curr > 0), cover on down (gi_curr < 0)
             if qty < 0:
-                applied_steps = min(abs(delta_idx), int(self._max_steps))
-                if delta_idx > 0 and (not is_spot):
+                applied_steps = min(abs(gi_curr), int(self._max_steps))
+                
+                if gi_curr > 0 and (not is_spot):
+                    # ===============================================
+                    # 动态加仓逻辑：基于趋势强度和策略模式调整阈值
+                    # ===============================================
+                    # 计算当前pnl（空仓方向相反）
+                    pos_for_pnl = context.portfolio.positions.get(symbol)
+                    pnl_curr = 0.0
+                    if pos_for_pnl:
+                        mark_px_curr = float(price_map.get(symbol) or pos_for_pnl.mark_price or 0.0)
+                        avg_px_curr = float(pos_for_pnl.avg_price or 0.0)
+                        lev_curr = float(getattr(pos_for_pnl, 'leverage', 1.0) or 1.0)
+                        if mark_px_curr > 0 and avg_px_curr > 0:
+                            # 空仓pnl计算：价格上涨亏损
+                            pnl_curr = (avg_px_curr - mark_px_curr) / avg_px_curr * 100.0 * lev_curr
+                    
+                    # 获取趋势评分(从compose参数传入)
+                    trend_score_for_check = self._current_trend_score
+                    
+                    # 调用动态加仓判断方法
+                    allowed, reason = self._should_allow_grid_add(
+                        symbol=symbol,
+                        pnl_pct=pnl_curr,
+                        trend_score=trend_score_for_check,
+                        strategy_mode=self._current_strategy_mode,
+                        grid_count=1
+                    )
+                    
+                    if not allowed:
+                        logger.warning(f"⛔ {symbol}: Grid short add BLOCKED - {reason}")
+                        noop_reasons.append(f"{symbol}: Grid short add blocked - {reason}")
+                        continue
+                    else:
+                        logger.debug(f"✅ {symbol}: Grid short add allowed - {reason}")
+                    
+                    # ✅ 风控检查：最大持仓数限制（加仓也需要检查）
+                    current_position_count = sum(
+                        1 for s in symbols 
+                        if s in context.portfolio.positions 
+                        and abs(float(getattr(context.portfolio.positions.get(s), 'quantity', 0.0) or 0.0)) > self._quantity_precision
+                    )
+                    if current_position_count >= self._max_concurrent_positions:
+                        noop_reasons.append(
+                            f"{symbol}: Max concurrent positions ({self._max_concurrent_positions}) reached (grid short add blocked), "
+                            f"current: {current_position_count}"
+                        )
+                        continue
+                    
+                    # ✅ 风控检查：开仓冷却（加仓也视为开仓）
+                    if self._last_open_ts > 0:
+                        elapsed_ms = ts - self._last_open_ts
+                        if elapsed_ms < self._min_open_interval_ms:
+                            noop_reasons.append(
+                                f"{symbol}: Open cooldown active (grid short add blocked), "
+                                f"elapsed: {elapsed_ms/1000:.0f}s < required: {self._min_open_interval_ms/1000:.0f}s"
+                            )
+                            continue
+                    
+                    # 价格高于 avg_price（对空仓不利），加仓摊平成本
+                    logger.info(
+                        f"{symbol}: Grid short add triggered - price {curr_px:.4f} is {gi_curr} grid(s) above avg {avg_px:.4f}"
+                    )
                     items.append(
                         TradeDecisionItem(
                             instrument=InstrumentRef(
@@ -709,33 +1294,44 @@ class GridComposer(BaseComposer):
                                 ),
                             ),
                             confidence=min(1.0, applied_steps / float(self._max_steps)),
-                            rationale=f"Grid short add: crossed {abs(delta_idx)} grid(s) up, applying {applied_steps} (prev={prev_px:.4f} → curr={curr_px:.4f}) around avg {avg_px:.4f}{self._zone_suffix(context)}",
+                            rationale=f"Grid short add: price {curr_px:.4f} is {gi_curr} grid(s) above avg {avg_px:.4f}, adding {applied_steps} step(s){self._zone_suffix(context)}",
                         )
                     )
-                elif delta_idx < 0:
-                    items.append(
-                        TradeDecisionItem(
-                            instrument=InstrumentRef(
-                                symbol=symbol,
-                                exchange_id=self._request.exchange_config.exchange_id,
-                            ),
-                            action=TradeDecisionAction.CLOSE_SHORT,
-                            target_qty=min(abs(qty), base_qty * applied_steps),
-                            leverage=1.0,
-                            confidence=min(1.0, applied_steps / float(self._max_steps)),
-                            rationale=f"Grid short cover: crossed {abs(delta_idx)} grid(s) down, applying {applied_steps} (prev={prev_px:.4f} → curr={curr_px:.4f}) around avg {avg_px:.4f}{self._zone_suffix(context)}",
+                    # ✅ 更新开仓时间戳（加仓也算开仓）
+                    self._last_open_ts = ts
+                elif gi_curr < 0:
+                    # 价格低于 avg_price（对空仓有利），减仓锁定利润
+                    # 计算当前盈亏
+                    price_move_pct = (curr_px - avg_px) / avg_px
+                    pnl_estimate = -price_move_pct * 100  # 对空仓，价格下跌是盈利
+                    
+                    # 条件：跨越至少 1 个 grid 或 盈利超过 5%
+                    should_close = (applied_steps >= 1) or (pnl_estimate >= 5.0)
+                    
+                    if should_close:
+                        pos_for_close = context.portfolio.positions.get(symbol)
+                        close_leverage = float(getattr(pos_for_close, 'leverage', 1.0) or 1.0)
+                        
+                        logger.info(
+                            f"{symbol}: Grid short cover - price {curr_px:.4f} is {abs(gi_curr)} grid(s) below avg {avg_px:.4f}, pnl_est={pnl_estimate:.2f}%"
                         )
-                    )
-                else:
-                    if avg_px > 0:
-                        lower = avg_px * (1.0 - self._step_pct)
-                        upper = avg_px * (1.0 + self._step_pct)
-                        noop_reasons.append(
-                            f"{symbol}: short position — no grid index change (prev={prev_px:.4f}, curr={curr_px:.4f}) within [{lower:.4f}, {upper:.4f}]"
+                        items.append(
+                            TradeDecisionItem(
+                                instrument=InstrumentRef(
+                                    symbol=symbol,
+                                    exchange_id=self._request.exchange_config.exchange_id,
+                                ),
+                                action=TradeDecisionAction.CLOSE_SHORT,
+                                target_qty=min(abs(qty), base_qty * applied_steps),
+                                leverage=close_leverage,
+                                confidence=min(1.0, applied_steps / float(self._max_steps)),
+                                rationale=f"Grid short cover: price {curr_px:.4f} is {abs(gi_curr)} grid(s) below avg {avg_px:.4f}, pnl_est={pnl_estimate:.2f}%, reducing {applied_steps} step(s){self._zone_suffix(context)}",
+                            )
                         )
                     else:
-                        noop_reasons.append(
-                            f"{symbol}: short position — missing avg_price"
+                        logger.debug(
+                            f"{symbol}: Grid short cover skipped - gi_curr={gi_curr} applied_steps={applied_steps} "
+                            f"pnl_est={pnl_estimate:.2f}% (need >=1 step or >=5% profit)"
                         )
                 continue
 
