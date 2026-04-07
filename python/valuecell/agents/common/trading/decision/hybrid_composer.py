@@ -84,6 +84,62 @@ class HybridComposer(BaseComposer):
         self._last_close_ts = 0
         self._close_cooldown_cycles = 3  # 平仓后等待3个周期再开仓
     
+    def reload_params(self, params: dict) -> dict:
+        """
+        热重载策略参数（无需重启引擎）
+        
+        从优化器读取最新参数后调用此方法，更新 GridComposer 的所有关键参数。
+        这样模拟盘和实盘都能在下一周期立即使用最新参数。
+        
+        Args:
+            params: 从 current_strategy_params.json 读取的参数字典
+            
+        Returns:
+            实际更新的字段列表
+        """
+        from ..models import TradingConfig
+        
+        tc = self._grid_composer._request.trading_config
+        
+        # TradingConfig 字段映射: optimizer_key -> (config_key, validator_fn)
+        PARAM_MAP = {
+            'tier1_tp_threshold_pct': ('tier1_tp_threshold_pct', float),
+            'tier2_tp_threshold_pct': ('tier2_tp_threshold_pct', float),
+            'tier3_tp_threshold_pct': ('tier3_tp_threshold_pct', float),
+            'tier4_tp_threshold_pct': ('tier4_tp_threshold_pct', float),
+            'trailing_stop_drawdown_pct': ('trailing_stop_drawdown_pct', float),
+            'min_profit_for_trailing_pct': ('min_profit_for_trailing_pct', float),
+            'stop_loss_pct': ('stop_loss_pct', float),
+            'take_profit_pct': ('take_profit_pct', float),
+        }
+        
+        updated = []
+        for optimizer_key, (config_key, validator) in PARAM_MAP.items():
+            if optimizer_key in params:
+                old_val = getattr(tc, config_key, None)
+                new_val = validator(params[optimizer_key])
+                if old_val is not None and abs(old_val - new_val) > 1e-9:
+                    setattr(tc, config_key, new_val)
+                    updated.append((config_key, old_val, new_val))
+        
+        # 同步 GridComposer 的实例属性（有些逻辑直接读实例属性）
+        gc = self._grid_composer
+        if 'max_loss_per_trade_pct' in params or 'max_loss_per_trade' in params:
+            key = 'max_loss_per_trade_pct' if 'max_loss_per_trade_pct' in params else 'max_loss_per_trade'
+            old_val = gc._max_loss_per_trade_pct
+            new_val = float(params[key])
+            if abs(old_val - new_val) > 1e-9:
+                gc._max_loss_per_trade_pct = new_val
+                updated.append(('_max_loss_per_trade_pct', old_val, new_val))
+        
+        if updated:
+            logger.info(
+                f"  [HybridComposer] 热重载 {len(updated)} 个参数: "
+                + ", ".join(f"{k}={old}->{new}" for k, old, new in updated)
+            )
+        
+        return updated
+    
     async def compose(self, context: ComposeContext) -> ComposeResult:
         """
         执行混合策略决策
@@ -119,7 +175,8 @@ class HybridComposer(BaseComposer):
         grid_result = await self._grid_composer.compose(
             context, 
             trend_bias=trend_result.bias,
-            strategy_mode=trend_result.strategy_mode
+            strategy_mode=trend_result.strategy_mode,
+            trend_score=trend_result.trend_score
         )
         grid_instructions = grid_result.instructions
         

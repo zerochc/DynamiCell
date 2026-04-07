@@ -64,7 +64,7 @@ class TrendAnalyzer:
     
     # 趋势判定阈值
     STRONG_TREND_THRESHOLD = 50  # 强趋势阈值
-    WEAK_TREND_THRESHOLD = 20    # 弱趋势阈值
+    WEAK_TREND_THRESHOLD = 30    # v1调优: 20→30，提高入场门槛，只在趋势更明确时开仓
     
     # 资金流向权重
     CAPITAL_FLOW_WEIGHT = 0.4
@@ -87,12 +87,12 @@ class TrendAnalyzer:
     TREND_SCORE_SMOOTHING = 0.5
     
     # 趋势切换冷却期（周期数）
-    TREND_SWITCH_COOLDOWN = 5
+    TREND_SWITCH_COOLDOWN = 8  # v1调优: 5→8，趋势切换后多等几个周期再行动
     
     # 滞后阈值（防止边界抖动）
     # 例如：从震荡切换到趋势需要超过 WEAK_TREND_THRESHOLD + HYSTERESIS
     #       从趋势回到震荡需要低于 WEAK_TREND_THRESHOLD - HYSTERESIS
-    HYSTERESIS = 10
+    HYSTERESIS = 15  # v1调优: 10→15，增大滞后阈值，防止趋势频繁切换
     
     def __init__(self, request: UserRequest) -> None:
         self._request = request
@@ -235,8 +235,10 @@ class TrendAnalyzer:
                 strategy_mode = self._locked_mode or new_mode
                 bias = self._locked_bias or new_bias
             
-            # 增加冷却计数
-            self._cooldown_counter += 1
+            # 增加冷却计数，钳制在上限防止无限超出分母
+            self._cooldown_counter = min(
+                self._cooldown_counter + 1, self.TREND_SWITCH_COOLDOWN
+            )
             
             confidence = self._calculate_confidence(
                 capital_flow_score, direction_score, trend_score
@@ -365,6 +367,8 @@ class TrendAnalyzer:
         for fv in context.features or []:
             symbol = fv.instrument.symbol
             if symbol not in symbols:
+                # 清理不再交易 symbol 的历史数据，防止内存泄漏
+                self._prev_oi.pop(symbol, None)
                 continue
                 
             meta = fv.meta or {}

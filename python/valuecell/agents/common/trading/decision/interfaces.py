@@ -115,6 +115,7 @@ class BaseComposer(ABC):
         allowed_lev: float,
         projected_gross: float,
         price_map: Dict[str, float],
+        is_close: bool = False,  # 平仓指令豁免min_trade_qty/min_notional过滤
     ) -> tuple:
         """Normalize quantity through all guardrails: filters, caps, and buying power.
 
@@ -133,6 +134,7 @@ class BaseComposer(ABC):
             constraints.max_order_qty,
             constraints.min_notional,
             price_map,
+            is_close=is_close,  # 平仓指令豁免min限制
         )
         logger.debug(f"_normalize_quantity Step 1: {symbol} qty={qty} after filters")
 
@@ -194,7 +196,8 @@ class BaseComposer(ABC):
 
         # Step 2.5: Re-check min_notional after capping
         # The cap might have reduced quantity below min_notional threshold
-        if constraints.min_notional is not None and price is not None and price > 0:
+        # 平仓指令豁免 min_notional 检查
+        if not is_close and constraints.min_notional is not None and price is not None and price > 0:
             notional_after_cap = qty * price
             
             # Handle min_notional as either a scalar or a dict (per-symbol)
@@ -422,6 +425,11 @@ class BaseComposer(ABC):
                 quantity = abs(delta)
 
                 # Normalize quantity through all guardrails
+                # 平仓指令豁免min_trade_qty/min_notional过滤，避免残仓被过滤为0导致SKIPPED CLOSE
+                is_close_instruction = item.action in (
+                    TradeDecisionAction.CLOSE_LONG,
+                    TradeDecisionAction.CLOSE_SHORT,
+                )
                 logger.debug(f"Before normalize: {symbol} quantity={quantity}")
                 quantity, consumed_bp = self._normalize_quantity(
                     symbol,
@@ -433,6 +441,7 @@ class BaseComposer(ABC):
                     allowed_lev,
                     projected_gross,
                     price_map,
+                    is_close=is_close_instruction,  # 平仓指令豁免min限制
                 )
                 logger.debug(
                     f"After normalize: {symbol} quantity={quantity}, consumed_bp={consumed_bp}"
@@ -622,6 +631,7 @@ class BaseComposer(ABC):
         max_order_qty: Optional[float],
         min_notional: Optional[float],
         price_map: Dict[str, float],
+        is_close: bool = False,  # 平仓指令豁免最小交易量限制
     ) -> float:
         qty = quantity
         logger.debug(f"Filtering {symbol}: initial qty={qty}")
@@ -637,6 +647,14 @@ class BaseComposer(ABC):
         if qty <= 0:
             logger.warning(f"FILTERED: {symbol} qty={qty} <= 0")
             return 0.0
+
+        # 平仓指令豁免 min_trade_qty 和 min_notional 检查
+        # 开仓才需要满足最小交易量，平仓需要尽可能完全执行以避免残仓卷入SKIPPED CLOSE循环
+        if is_close:
+            logger.debug(
+                f"{symbol}: CLOSE instruction exempted from min_trade_qty/min_notional check, using qty={qty}"
+            )
+            return qty
 
         if qty < min_trade_qty:
             logger.warning(

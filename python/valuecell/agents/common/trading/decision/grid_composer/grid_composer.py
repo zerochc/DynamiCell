@@ -53,7 +53,7 @@ class GridComposer(BaseComposer):
         use_llm_params: bool = False,
         default_slippage_bps: int = 25,
         quantity_precision: float = 1e-9,
-        max_loss_per_trade_pct: float = -5.0,  # 单笔最大亏损百分比（-6.0%→-5.0%，5x杠杆下仅需价格跌1%即触发，阈值更紧）
+        max_loss_per_trade_pct: float = -3.0,  # 单笔最大亏损百分比（v1调优: -4.0%→-3.0%，更快止损减少单次大亏）
         max_concurrent_positions: int = 3,  # 最大同时持仓数（风控：防止持仓累积）
         min_open_interval_sec: int = 300,  # 最小开仓间隔秒数（风控：防止频繁开仓）
     ) -> None:
@@ -94,7 +94,22 @@ class GridComposer(BaseComposer):
         # 新增: stopped_symbols自动恢复机制
         self._stopped_timestamps: dict[str, int] = {}  # {symbol: stop_timestamp}
         self._stopped_cooldown_cycles: dict[str, int] = {}  # {symbol: elapsed_cycles}
-        self.STOP_LOSS_COOLDOWN_CYCLES = 20  # 20个策略周期后自动恢复（约20*70s≈23分钟，防止止损后立即反向开仓）
+        self.STOP_LOSS_COOLDOWN_CYCLES = 30  # v1调优: 20→30, 止损后更长冷却，避免连续亏损
+        
+        # 新增：冷却期满后等待趋势确认的symbols（不直接恢复完全开仓权限）
+        # symbol从_stopped_symbols移出后先进入此集合，需趋势方向确认才真正允许开新仓
+        self._post_sl_symbols: set[str] = set()
+        # 趋势确认阈值：开空需trend_score < -阈值，开多需trend_score > +阈值
+        self._sl_trend_confirm_threshold: float = 3.0
+        
+        # 新增：追踪每个symbol实际加仓层数 {symbol: grid_count}
+        # 用于_should_allow_grid_add方法的网格数量上限校验
+        self._position_grid_counts: dict[str, int] = {}
+        
+        # 新增：post_sl趋势确认等待周期计数，防止盘整行情中永久防入场
+        # 最大等待60个周期（约70*60s＝70分钟）后强制入场
+        self._post_sl_pending_cycles: dict[str, int] = {}  # {symbol: waited_cycles}
+        self.POST_SL_MAX_WAIT_CYCLES = 40  # v1调优: 60→40, 减少盲目强制恢复风险
         
         # Tiered take-profit tracking: {symbol: {partial_closed: bool, peak_pnl: float}}
         self._tp_tracking: dict[str, dict] = {}
@@ -169,18 +184,22 @@ class GridComposer(BaseComposer):
         pnl_pct: float, 
         trend_score: float,
         strategy_mode,
-        grid_count: int
+        grid_count: int,
+        position_side: str = "long",  # 当前持仓方向: 'long' 或 'short'
     ) -> Tuple[bool, str]:
         """
         优化后的加仓判断逻辑
         
         规则:
         1. 顺势策略(FOLLOW_TREND_GRID)
+           - 持仓方向与趋势方向必须一致（多头要求trend>0，空头要求trend<0）
            - 趋势强(|trend_score| > 30): 允许加仓至 -8%
            - 趋势中等(20-30): 允许加仓至 -6%
            - 趋势弱(<20): 允许加仓至 -5%
            
         2. 逆势策略(COUNTER_TREND_GRID)
+           - trend_score <= -5 时禁止逆势多头加仓
+           - trend_score >= +5 时禁止逆势空头加仓
            - 严格限制: 仅在 -3% 以内允许加仓
            
         3. 震荡策略(PAUSE/其他)
@@ -192,6 +211,7 @@ class GridComposer(BaseComposer):
             trend_score: 趋势评分
             strategy_mode: 策略模式
             grid_count: 当前网格数量
+            position_side: 持仓方向 'long' 或 'short'
             
         Returns:
             (是否允许, 原因)
@@ -205,9 +225,20 @@ class GridComposer(BaseComposer):
         
         # 根据策略模式确定加仓阈值
         if strategy_mode == StrategyMode.FOLLOW_TREND_GRID:
-            # 顺势策略: 根据趋势强度动态调整
+            # 顺势策略：持仓方向必须与趋势方向一致才允许加仓
+            # 多头仓位要求 trend_score > 0（上行趋势），空头仓位要求 trend_score < 0（下行趋势）
+            if position_side == "long" and trend_score <= 0:
+                return False, (
+                    f"顺势策略-方向校验: 持多头但trend_score={trend_score:.1f} <= 0，"
+                    f"趋势已转向，禁止顺势多头加仓（防止趋势反转后继续做多）"
+                )
+            if position_side == "short" and trend_score >= 0:
+                return False, (
+                    f"顺势策略-方向校验: 持空头但trend_score={trend_score:.1f} >= 0，"
+                    f"趋势已转向，禁止顺势空头加仓（防止趋势反转后继续做空）"
+                )
+            # 根据趋势强度动态调整加仓亏损容忍阈值
             abs_trend = abs(trend_score)
-            
             if abs_trend > 30:
                 # 强趋势: 允许更大回撤加仓
                 threshold = -8.0
@@ -223,13 +254,18 @@ class GridComposer(BaseComposer):
         
         elif strategy_mode == StrategyMode.COUNTER_TREND_GRID:
             # 逆势策略: 严格限制，避免逆势加仓亏损扩大
-            # P4修复：当趋势分数 < -5 时表示市场处于持续下行趋势而非震荡，
-            # 此时禁止逆势多头加仓，避免在单边下行行情中大量堆积多头仓位
-            TREND_SCORE_LONG_BLOCK_THRESHOLD = -5.0
+            # 趋势过滤：明显趋势行情下禁止逆势加仓（阈值±15，防止单边行情中持续被砸）
+            TREND_SCORE_LONG_BLOCK_THRESHOLD = -15.0   # trend_score <= -15 禁止逆势多头加仓
+            TREND_SCORE_SHORT_BLOCK_THRESHOLD = 15.0   # trend_score >= +15 禁止逆势空头加仓
             if trend_score <= TREND_SCORE_LONG_BLOCK_THRESHOLD:
                 return False, (
                     f"逆势策略-趋势过滤: trend_score={trend_score:.1f} <= {TREND_SCORE_LONG_BLOCK_THRESHOLD:.1f}，"
-                    f"市场处于持续下行趋势，禁止逆势多头加仓（防止单边下跌中仓位累积）"
+                    f"市场处于强势下行（单边），禁止逆势多头加仓（防止单边下跌中仓位无限累积）"
+                )
+            if trend_score >= TREND_SCORE_SHORT_BLOCK_THRESHOLD:
+                return False, (
+                    f"逆势策略-趋势过滤: trend_score={trend_score:.1f} >= {TREND_SCORE_SHORT_BLOCK_THRESHOLD:.1f}，"
+                    f"市场处于强势上行（单边），禁止逆势空头加仓（防止单边上涨中空仓无限累积）"
                 )
             threshold = -3.0
             reason = "逆势策略(严格)"
@@ -259,42 +295,54 @@ class GridComposer(BaseComposer):
         # Define symbols early for use in TP/SL and param logic
         symbols = list(dict.fromkeys(self._request.trading_config.symbols))
         
-        # ========== 新增: 检查stopped_symbols自动恢复条件 ==========
+        # ========== 检查stopped_symbols自动恢复条件 ==========
         symbols_to_resume = []
         for symbol in list(self._stopped_symbols):  # 使用list()避免迭代时修改集合
+            if symbol not in self._stopped_cooldown_cycles:
+                # 异常情况：在stopped_symbols中但没有cooldown计数，初始化为0
+                self._stopped_cooldown_cycles[symbol] = 0
+                logger.warning(
+                    f"⚠️ {symbol} in stopped_symbols but missing cooldown counter, resetting to 0"
+                )
+                continue
+            
             # 增加冷却周期计数
-            if symbol in self._stopped_cooldown_cycles:
-                self._stopped_cooldown_cycles[symbol] += 1
-                elapsed_cycles = self._stopped_cooldown_cycles[symbol]
+            self._stopped_cooldown_cycles[symbol] += 1
+            elapsed_cycles = self._stopped_cooldown_cycles[symbol]
+            
+            logger.debug(
+                f"⏳ {symbol} stop-loss cooldown: {elapsed_cycles}/{self.STOP_LOSS_COOLDOWN_CYCLES} cycles"
+            )
+            
+            # 检查是否满足恢复条件（冷却期满）
+            if elapsed_cycles >= self.STOP_LOSS_COOLDOWN_CYCLES:
+                # 额外检查: 持仓已清零才能恢复
+                pos = context.portfolio.positions.get(symbol)
+                qty = float(getattr(pos, "quantity", 0.0) or 0.0)
                 
-                # 检查是否满足恢复条件
-                if elapsed_cycles >= self.STOP_LOSS_COOLDOWN_CYCLES:
-                    # 额外检查: 持仓已清零
-                    pos = context.portfolio.positions.get(symbol)
-                    qty = float(getattr(pos, "quantity", 0.0) or 0.0)
-                    
-                    if abs(qty) <= self._quantity_precision:
-                        symbols_to_resume.append(symbol)
-                    else:
-                        logger.warning(
-                            f"⚠️ {symbol} cooldown expired ({elapsed_cycles} cycles) "
-                            f"but position not cleared (qty={qty:.4f}). Keeping in stopped list."
-                        )
-            else:
-                # ✅ 修复：如果不在stopped_symbols中，确保清零cooldown计数
-                if symbol in self._stopped_cooldown_cycles:
-                    self._stopped_cooldown_cycles.pop(symbol, None)
-                    logger.debug(f"✅ Cleared cooldown counter for {symbol} (not in stopped list)")
+                if abs(qty) <= self._quantity_precision:
+                    symbols_to_resume.append(symbol)
+                else:
+                    # 仓位未清零：重置计数器到 STOP_LOSS_COOLDOWN_CYCLES - 1，
+                    # 使下一个周期再次触发此检查，而不是无限累加超过分母
+                    self._stopped_cooldown_cycles[symbol] = self.STOP_LOSS_COOLDOWN_CYCLES - 1
+                    logger.warning(
+                        f"⚠️ {symbol} cooldown expired ({elapsed_cycles} cycles) "
+                        f"but position not cleared (qty={qty:.4f}). Keeping in stopped list. "
+                        f"Resetting counter to {self.STOP_LOSS_COOLDOWN_CYCLES - 1} to re-check next cycle."
+                    )
         
-        
-        # 批量恢复
+        # 批量恢复：从stopped移入post_sl（等待趋势确认）而非直接完全恢复
         for symbol in symbols_to_resume:
-            self._stopped_symbols.remove(symbol)
+            self._stopped_symbols.discard(symbol)
             self._stopped_timestamps.pop(symbol, None)
             self._stopped_cooldown_cycles.pop(symbol, None)
+            # 加入"等待趋势确认"集合，不立即允许开仓
+            self._post_sl_symbols.add(symbol)
             logger.warning(
-                f"♻️ Auto-resumed {symbol} after {self.STOP_LOSS_COOLDOWN_CYCLES} cycles. "
-                f"Trading is now allowed again."
+                f"♻️ {symbol} 冷却期满({self.STOP_LOSS_COOLDOWN_CYCLES}周期)，"
+                f"进入趋势确认等待期(需 trend_score > +{self._sl_trend_confirm_threshold} 开多 "
+                f"或 < -{self._sl_trend_confirm_threshold} 开空才允许入场)"
             )
         # ========== 恢复检查结束 ==========
 
@@ -567,7 +615,7 @@ class GridComposer(BaseComposer):
                 tier4_threshold = float(getattr(self._request.trading_config, 'tier4_tp_threshold_pct', 12.0))  # 新增：应对高利润场景
                 tiered_tp_ratio = float(getattr(self._request.trading_config, 'tiered_tp_close_ratio', 0.25))
                 base_trailing_drawdown = float(getattr(self._request.trading_config, 'trailing_stop_drawdown_pct', 1.8))  # 1.5 → 1.8
-                min_profit_for_trailing = float(getattr(self._request.trading_config, 'min_profit_for_trailing_pct', 4.0))  # 盈亏比优化：7.0 → 4.0
+                min_profit_for_trailing = float(getattr(self._request.trading_config, 'min_profit_for_trailing_pct', 2.5))  # 盈亏比优化：4.0 → 2.5
                 
                 # 初始化多层止盈跟踪状态
                 # tier_closed: 0=未触发, 1=tier1已触发, 2=tier2已触发, 3=tier3已触发, 4=tier4已触发
@@ -642,7 +690,7 @@ class GridComposer(BaseComposer):
                     
                     # Tier 4 TP: 第四层止盈 (新增：应对高利润场景)
                     if track['tier_closed'] == 3 and pnl_pct >= tier4_threshold:
-                        close_qty = quantity * tiered_tp_ratio
+                        close_qty = min(close_qty_per_tier, abs(quantity))
                         action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
                         logger.warning(
                             f"[TIER 4 TP] {symbol}: pnl={pnl_pct:.2f}% >= {tier4_threshold}%. "
@@ -670,14 +718,15 @@ class GridComposer(BaseComposer):
                             action=action, target_qty=abs(quantity), leverage=actual_leverage, confidence=1.0,
                             rationale=f"Full close: All 4 tiers completed, ensuring no position accumulation."
                         ))
-                        # 重置跟踪状态
+                        # 重置跟踪状态和加仓计数器（全量平仓）
                         self._tp_tracking[symbol] = {'tier_closed': 0, 'peak_pnl': 0.0, 'original_qty': 0.0}
+                        self._position_grid_counts.pop(symbol, None)
                         continue
                     
-                    # Trailing Stop: 移动止损保护剩余仓位 (已触发至少 tier1 后生效)
-                    # 优化：只有达到最小盈利目标后才启用追踪止损
+                    # Trailing Stop: 移动止损保护剩余仓位
+                    # 优化：只要达到最小盈利目标即启动回撤保护追踪止损，无需等待层级全平
                     # 动态回撤阈值：根据PnL调整容忍度
-                    if track['tier_closed'] >= 1 and track['peak_pnl'] >= min_profit_for_trailing:
+                    if track['peak_pnl'] >= min_profit_for_trailing:
                         # 动态计算回撤阈值
                         if pnl_pct >= 20.0:
                             trailing_drawdown = 3.0  # 高利润区，允许更大回撤
@@ -702,8 +751,9 @@ class GridComposer(BaseComposer):
                                 action=action, target_qty=abs(quantity), leverage=actual_leverage, confidence=1.0,
                                 rationale=f"Trailing stop: 从峰值{track['peak_pnl']:.2f}%回撤{drawdown:.2f}%>=阈值{trailing_drawdown}%. 平仓保护利润."
                             ))
-                            # 重置跟踪状态
+                            # 重置跟踪状态和加仓计数器
                             self._tp_tracking[symbol] = {'tier_closed': 0, 'peak_pnl': 0.0, 'original_qty': 0.0}
+                            self._position_grid_counts.pop(symbol, None)
                             continue
                 
                 # Fallback: 全量止盈 (所有层级都触发后的最终保护)
@@ -717,21 +767,32 @@ class GridComposer(BaseComposer):
                     ))
                     if symbol in self._tp_tracking:
                         self._tp_tracking[symbol] = {'tier_closed': 0, 'peak_pnl': 0.0, 'original_qty': 0.0}
+                    # 全量止盈平仓后重置加仓计数器
+                    self._position_grid_counts.pop(symbol, None)
                     continue
 
                 # ================================================
                 # 单笔最大亏损保护 (优先级最高)
                 # ================================================
-                MAX_LOSS_PER_TRADE = float(
+                base_max_loss = float(
                     getattr(self._request.trading_config, 'max_loss_per_trade_pct', self._max_loss_per_trade_pct)
                 )
+                # 动态阈值：高波动行情（|trend_score| > 15）时收紧止损，减少跳损风险
+                # 正常行情用配置值（默认-4.0%）；强趋势行情用-3.5%（更早出场）
+                abs_trend = abs(self._current_trend_score)
+                if abs_trend > 15:
+                    MAX_LOSS_PER_TRADE = -3.5
+                    loss_reason = f"动态止损-高波动(trend={self._current_trend_score:.1f})"
+                else:
+                    MAX_LOSS_PER_TRADE = base_max_loss
+                    loss_reason = f"标准止损(trend={self._current_trend_score:.1f})"
                 
                 # 检查单笔最大亏损（优先于分层止损）
                 if pnl_pct <= MAX_LOSS_PER_TRADE:
                     action = TradeDecisionAction.CLOSE_LONG if quantity > 0 else TradeDecisionAction.CLOSE_SHORT
                     logger.error(
                         f"⚠️ MAX LOSS PER TRADE triggered for {symbol}: "
-                        f"pnl={pnl_pct:.2f}% <= {MAX_LOSS_PER_TRADE}%. "
+                        f"pnl={pnl_pct:.2f}% <= {MAX_LOSS_PER_TRADE}% [{loss_reason}]. "
                         f"Closing position and entering {self.STOP_LOSS_COOLDOWN_CYCLES}-cycle cooldown to prevent immediate re-entry."
                     )
                     items.append(
@@ -744,13 +805,18 @@ class GridComposer(BaseComposer):
                             target_qty=abs(quantity),
                             leverage=actual_leverage,
                             confidence=1.0,
-                            rationale=f"Max Loss Protection: pnl={pnl_pct:.2f}% <= {MAX_LOSS_PER_TRADE}%. 单笔最大亏损保护平仓，进入{self.STOP_LOSS_COOLDOWN_CYCLES}周期冷却。"
+                            rationale=f"Max Loss Protection [{loss_reason}]: pnl={pnl_pct:.2f}% <= {MAX_LOSS_PER_TRADE}%. 单笔最大亏损保护平仓，进入{self.STOP_LOSS_COOLDOWN_CYCLES}周期冷却。"
                         )
                     )
-                    # P2修复：MAX LOSS触发后加入冷却，防止止损后立即反向开仓导致双向亏损
+                    # 止损后加入冷却，防止立即反向开仓
                     self._stopped_symbols.add(symbol)
                     self._stopped_timestamps[symbol] = ts
                     self._stopped_cooldown_cycles[symbol] = 0
+                    # 重置加仓计数器（仓位已清零）
+                    self._position_grid_counts.pop(symbol, None)
+                    # 确保不残留在post_sl集合中（若之前已在趋势确认等待期）
+                    self._post_sl_symbols.discard(symbol)
+                    self._post_sl_pending_cycles.pop(symbol, None)
                     continue  # 跳过后续止损检查
                 
                 # ================================================
@@ -808,6 +874,9 @@ class GridComposer(BaseComposer):
                     self._stopped_symbols.add(symbol)  # 禁止后续交易
                     self._stopped_timestamps[symbol] = ts  # 记录止损时间
                     self._stopped_cooldown_cycles[symbol] = 0  # 初始化冷却周期计数
+                    # 重置加仓计数器（仓位已清零）
+                    self._position_grid_counts.pop(symbol, None)
+                    self._post_sl_symbols.discard(symbol)
                     should_stop_strategy = True
                     continue
 
@@ -834,6 +903,9 @@ class GridComposer(BaseComposer):
                     self._stopped_symbols.add(symbol) # Blacklist this symbol
                     self._stopped_timestamps[symbol] = ts  # 记录止损时间
                     self._stopped_cooldown_cycles[symbol] = 0  # 初始化冷却周期计数
+                    # 重置加仓计数器（仓位已清零）
+                    self._position_grid_counts.pop(symbol, None)
+                    self._post_sl_symbols.discard(symbol)
                     should_stop_strategy = True  # Signal coordinator to stop the strategy
                     continue # Skip grid logic for this symbol
 
@@ -943,6 +1015,86 @@ class GridComposer(BaseComposer):
                     )
                     continue
                 
+                # ✅ 止损后趋势确认检查（冷却期满后进入此检查）
+                # 只有趋势方向与目标仓位方向一致才允许开新仓，防止"止损-恢复-再止损"恶性循环
+                if symbol in self._post_sl_symbols:
+                    # 递增等待周期计数
+                    waited = self._post_sl_pending_cycles.get(symbol, 0) + 1
+                    self._post_sl_pending_cycles[symbol] = waited
+                    
+                    # 超时强制恢复：盘整行情中避免永久阻止入场
+                    if waited >= self.POST_SL_MAX_WAIT_CYCLES:
+                        self._post_sl_symbols.discard(symbol)
+                        self._post_sl_pending_cycles.pop(symbol, None)
+                        logger.warning(
+                            f"⏰ {symbol} 趋势确认等待超时({waited}周期 >= {self.POST_SL_MAX_WAIT_CYCLES})，"
+                            f"强制恢复正常开仓权限 trend_score={trend_score:.1f}"
+                        )
+                        # 超时后不阻止，继续正常开仓逻辑
+                    else:
+                        # 根据策略模式和价格变动判断期望的开仓方向
+                        # FOLLOW_TREND_GRID: 趋势方向决定开仓方向（上涨→多，下跌→空）
+                        # COUNTER_TREND_GRID: 逆势操作（下跌→多，上涨→空，非Spot）
+                        target_is_long = False
+                        target_is_short = False
+                        
+                        if current_mode == StrategyMode.FOLLOW_TREND_GRID:
+                            # 顺势模式：跟随趋势方向
+                            if trend_bias == GridBias.LONG:
+                                target_is_long = True
+                            elif trend_bias == GridBias.SHORT and not is_spot:
+                                target_is_short = True
+                        else:
+                            # 逆势/震荡模式：高抛低吸
+                            if moved_down:
+                                target_is_long = True  # 下跌时低吸做多
+                            elif moved_up and not is_spot:
+                                target_is_short = True  # 上涨时高抛做空
+                        
+                        confirmed = False
+                        block_reason = ""
+                        
+                        if target_is_long:
+                            # 开多头需要 trend_score > +threshold（上升趋势确认）
+                            if trend_score > self._sl_trend_confirm_threshold:
+                                confirmed = True
+                                self._post_sl_symbols.discard(symbol)
+                                self._post_sl_pending_cycles.pop(symbol, None)
+                                logger.warning(
+                                    f"✅ {symbol} 趋势确认通过(开多)：trend_score={trend_score:.1f} "
+                                    f"> +{self._sl_trend_confirm_threshold:.1f}，允许重新入场做多"
+                                )
+                            else:
+                                block_reason = (
+                                    f"止损后等待趋势确认(开多被阻止): trend_score={trend_score:.1f} "
+                                    f"需要 > +{self._sl_trend_confirm_threshold:.1f} ({waited}/{self.POST_SL_MAX_WAIT_CYCLES}周期)"
+                                )
+                        elif target_is_short:
+                            # 开空头需要 trend_score < -threshold（下降趋势确认）
+                            if trend_score < -self._sl_trend_confirm_threshold:
+                                confirmed = True
+                                self._post_sl_symbols.discard(symbol)
+                                self._post_sl_pending_cycles.pop(symbol, None)
+                                logger.warning(
+                                    f"✅ {symbol} 趋势确认通过(开空)：trend_score={trend_score:.1f} "
+                                    f"< -{self._sl_trend_confirm_threshold:.1f}，允许重新入场做空"
+                                )
+                            else:
+                                block_reason = (
+                                    f"止损后等待趋势确认(开空被阻止): trend_score={trend_score:.1f} "
+                                    f"需要 < -{self._sl_trend_confirm_threshold:.1f} ({waited}/{self.POST_SL_MAX_WAIT_CYCLES}周期)"
+                                )
+                        else:
+                            # 价格未有效移动或模式不匹配，保持等待状态
+                            block_reason = (
+                                f"止损后等待趋势确认(无有效价格移动或模式不匹配): trend_score={trend_score:.1f} ({waited}/{self.POST_SL_MAX_WAIT_CYCLES}周期)"
+                            )
+                        
+                        if not confirmed:
+                            logger.debug(f"🔒 {symbol}: {block_reason}")
+                            noop_reasons.append(f"{symbol}: {block_reason}")
+                            continue
+                
                 # ✅ 风控检查：最大持仓数限制
                 current_position_count = sum(
                     1 for s in symbols 
@@ -968,6 +1120,7 @@ class GridComposer(BaseComposer):
                 
                 action = None
                 rationale = ""
+
                 
                 if current_mode == StrategyMode.FOLLOW_TREND_GRID:
                     # 顺势网格逻辑
@@ -997,14 +1150,14 @@ class GridComposer(BaseComposer):
                 else:  # COUNTER_TREND_GRID (逆势网格 / 震荡网格)
                     # 逆势网格逻辑：高抛低吸
                     if moved_down:
-                        # P4修复：新开多头前先检查趋势强度
-                        # 当trend_score <= -5时，市场处于持续下行趋势，不应逆势开多
-                        COUNTER_TREND_LONG_BLOCK = -5.0
+                        # 新开多头前检查趋势强度
+                        # 与加仓阶段一致，强势单边下行（score <= -15）时禁新开逆势多头
+                        COUNTER_TREND_LONG_BLOCK = -15.0
                         current_trend = getattr(self, '_current_trend_score', 0.0)
                         if current_trend <= COUNTER_TREND_LONG_BLOCK:
                             noop_reasons.append(
                                 f"{symbol}: Counter-Trend LONG blocked — trend_score={current_trend:.1f} <= {COUNTER_TREND_LONG_BLOCK:.1f}，"
-                                f"市场处于持续下行趋势，禁止逆势新开多头仓（防止单边下跌踏空）"
+                                f"市场处于强势单边下行，禁止逆势新开多头仓"
                             )
                             continue
                         # 价格下跌 → 低吸做多
@@ -1018,6 +1171,16 @@ class GridComposer(BaseComposer):
                             )
                             continue
                         else:
+                            # 新开空头前检查趋势强度
+                            # 与加仓阶段一致，强势单边上涨（score >= +15）时禁新开逆势空头
+                            COUNTER_TREND_SHORT_BLOCK = 15.0
+                            current_trend = getattr(self, '_current_trend_score', 0.0)
+                            if current_trend >= COUNTER_TREND_SHORT_BLOCK:
+                                noop_reasons.append(
+                                    f"{symbol}: Counter-Trend SHORT blocked — trend_score={current_trend:.1f} >= {COUNTER_TREND_SHORT_BLOCK:.1f}，"
+                                    f"市场处于强势单边上涨，禁止逆势新开空头仓"
+                                )
+                                continue
                             # 合约：价格上涨 → 高抛做空
                             action = TradeDecisionAction.OPEN_SHORT
                             rationale = f"Counter-Trend SHORT: high sell - crossed up ≥1 step from {prev_px:.4f} to {curr_px:.4f}{self._zone_suffix(context)}"
@@ -1059,8 +1222,9 @@ class GridComposer(BaseComposer):
                         rationale=rationale,
                     )
                 )
-                # ✅ 更新开仓时间戳以触发冷却机制
+                # ✅ 更新开仓时间戳以触发冷却机制，并初始化加仓层数计数为1
                 self._last_open_ts = ts
+                self._position_grid_counts[symbol] = 1  # 新开仓，层数从1开始
                 continue
 
             # With position: adjust strictly when crossing grid lines from previous to current price
@@ -1129,13 +1293,17 @@ class GridComposer(BaseComposer):
                     # 获取趋势评分(从compose参数传入)
                     trend_score_for_check = self._current_trend_score
                     
+                    # 读取该symbol实际加仓层数（修复：原硬编码为1）
+                    current_grid_count = self._position_grid_counts.get(symbol, 1)
+                    
                     # 调用动态加仓判断方法
                     allowed, reason = self._should_allow_grid_add(
                         symbol=symbol,
                         pnl_pct=pnl_curr,
                         trend_score=trend_score_for_check,
                         strategy_mode=self._current_strategy_mode,
-                        grid_count=1  # 简化：当前实现中每次加仓视为1个网格
+                        grid_count=current_grid_count,
+                        position_side="long",  # 多头持仓方向
                     )
                     
                     if not allowed:
@@ -1188,11 +1356,12 @@ class GridComposer(BaseComposer):
                                 ),
                             ),
                             confidence=min(1.0, applied_steps / float(self._max_steps)),
-                            rationale=f"Grid long add: price {curr_px:.4f} is {abs(gi_curr)} grid(s) below avg {avg_px:.4f}, adding {applied_steps} step(s){self._zone_suffix(context)}",
+                            rationale=f"Grid long add: price {curr_px:.4f} is {abs(gi_curr)} grid(s) below avg {avg_px:.4f}, adding {applied_steps} step(s) [layer={current_grid_count}]{self._zone_suffix(context)}",
                         )
                     )
-                    # ✅ 更新开仓时间戳（加仓也算开仓）
+                    # ✅ 更新开仓时间戳和加仓层数
                     self._last_open_ts = ts
+                    self._position_grid_counts[symbol] = current_grid_count + 1
                 elif gi_curr > 0:
                     # 价格高于 avg_price，减仓锁定利润
                     pos_for_close = context.portfolio.positions.get(symbol)
@@ -1231,8 +1400,11 @@ class GridComposer(BaseComposer):
                             # 空仓pnl计算：价格上涨亏损
                             pnl_curr = (avg_px_curr - mark_px_curr) / avg_px_curr * 100.0 * lev_curr
                     
-                    # 获取趋势评分(从compose参数传入)
+                    # 获取趋势评分(从所属 compose 参数传入)
                     trend_score_for_check = self._current_trend_score
+                    
+                    # 读取该symbol实际加仓层数（修复：原硬编码为1）
+                    current_grid_count = self._position_grid_counts.get(symbol, 1)
                     
                     # 调用动态加仓判断方法
                     allowed, reason = self._should_allow_grid_add(
@@ -1240,7 +1412,8 @@ class GridComposer(BaseComposer):
                         pnl_pct=pnl_curr,
                         trend_score=trend_score_for_check,
                         strategy_mode=self._current_strategy_mode,
-                        grid_count=1
+                        grid_count=current_grid_count,
+                        position_side="short",  # 空头持仓方向
                     )
                     
                     if not allowed:
@@ -1294,11 +1467,12 @@ class GridComposer(BaseComposer):
                                 ),
                             ),
                             confidence=min(1.0, applied_steps / float(self._max_steps)),
-                            rationale=f"Grid short add: price {curr_px:.4f} is {gi_curr} grid(s) above avg {avg_px:.4f}, adding {applied_steps} step(s){self._zone_suffix(context)}",
+                            rationale=f"Grid short add: price {curr_px:.4f} is {gi_curr} grid(s) above avg {avg_px:.4f}, adding {applied_steps} step(s) [layer={current_grid_count}]{self._zone_suffix(context)}",
                         )
                     )
-                    # ✅ 更新开仓时间戳（加仓也算开仓）
+                    # ✅ 更新开仓时间戳和加仓层数
                     self._last_open_ts = ts
+                    self._position_grid_counts[symbol] = current_grid_count + 1
                 elif gi_curr < 0:
                     # 价格低于 avg_price（对空仓有利），减仓锁定利润
                     # 计算当前盈亏

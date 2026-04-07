@@ -10,6 +10,7 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Dict, List, Optional
 
 import ccxt.async_support as ccxt
@@ -115,6 +116,13 @@ class CCXTExecutionGateway(BaseExecutionGateway):
         config = {
             "enableRateLimit": True,  # Respect rate limits
             "timeout": 30000,  # 30 seconds timeout for API requests
+            # 自动检测系统代理（支持 Clash/V2Ray 等本地代理）
+            # HTTPS_PROXY / HTTP_PROXY 环境变量由启动脚本设置
+            "proxy": (
+                os.environ.get("HTTPS_PROXY")
+                or os.environ.get("http_proxy")
+                or ""
+            ),
             "options": {
                 "defaultType": self._choose_default_type_for_exchange(),
                 **self._ccxt_options,
@@ -912,6 +920,9 @@ class CCXTExecutionGateway(BaseExecutionGateway):
         amount = float(inst.quantity)
         price = float(inst.limit_price) if inst.limit_price else None
 
+        # 保存原始请求数量（base单位），用于返回
+        requested_qty_base = float(inst.quantity)
+
         # For OKX derivatives, amount must be in contracts; convert from base units if needed
         ct_val = None
         try:
@@ -943,7 +954,7 @@ class CCXTExecutionGateway(BaseExecutionGateway):
                 instruction_id=inst.instruction_id,
                 instrument=inst.instrument,
                 side=local_side,
-                requested_qty=float(inst.quantity),
+                requested_qty=requested_qty_base,
                 filled_qty=0.0,
                 status=TxStatus.REJECTED,
                 reason="amount_too_small_for_precision",
@@ -962,7 +973,7 @@ class CCXTExecutionGateway(BaseExecutionGateway):
                 instruction_id=inst.instruction_id,
                 instrument=inst.instrument,
                 side=local_side,
-                requested_qty=float(inst.quantity),
+                requested_qty=requested_qty_base,
                 filled_qty=0.0,
                 status=TxStatus.REJECTED,
                 reason=reject_reason,
@@ -993,7 +1004,7 @@ class CCXTExecutionGateway(BaseExecutionGateway):
                             instruction_id=inst.instruction_id,
                             instrument=inst.instrument,
                             side=local_side,
-                            requested_qty=float(inst.quantity),
+                            requested_qty=requested_qty_base,
                             filled_qty=0.0,
                             status=TxStatus.REJECTED,
                             reason=reject_reason,
@@ -1036,7 +1047,7 @@ class CCXTExecutionGateway(BaseExecutionGateway):
                                 instruction_id=inst.instruction_id,
                                 instrument=inst.instrument,
                                 side=local_side,
-                                requested_qty=float(inst.quantity),
+                                requested_qty=requested_qty_base,
                                 filled_qty=0.0,
                                 status=TxStatus.REJECTED,
                                 reason=reject_reason,
@@ -1201,7 +1212,8 @@ class CCXTExecutionGateway(BaseExecutionGateway):
 
         # Determine status
         status = TxStatus.FILLED
-        if filled_qty < amount * 0.99:  # Allow 1% tolerance
+        # filled_qty 已经是 base 单位，requested_qty_base 也是 base 单位，保持一致比较
+        if filled_qty < requested_qty_base * 0.99:  # Allow 1% tolerance
             status = TxStatus.PARTIAL
         if filled_qty == 0:
             status = TxStatus.REJECTED
@@ -1210,7 +1222,7 @@ class CCXTExecutionGateway(BaseExecutionGateway):
             instruction_id=inst.instruction_id,
             instrument=inst.instrument,
             side=local_side,
-            requested_qty=amount,
+            requested_qty=requested_qty_base,
             filled_qty=filled_qty,
             avg_exec_price=avg_price if avg_price > 0 else None,
             slippage_bps=slippage_bps,
